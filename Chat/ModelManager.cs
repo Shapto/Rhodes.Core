@@ -100,6 +100,11 @@ public sealed class ModelManager
                 return engineManager.CurrentStrataModel?.Id ?? "";
             }
 
+            if (engineManager.IsPolyStrata)
+            {
+                return engineManager.PolyStrataModelName;
+            }
+
             lock (stateLock)
             {
                 return currentModel;
@@ -112,12 +117,56 @@ public sealed class ModelManager
     /// file's name, which keeps RustingStrata from swapping to another file in its folder.
     /// </summary>
     /// <summary>
-    /// The current model's own sampling (rhodes.temperature and friends in its strata-models.ini section), or null:
-    /// then Closure's requests use the built-in presets, which are Qwen's recommendations.
+    /// The current model's own sampling, or null: then Closure's requests use the built-in presets, which are Qwen's
+    /// recommendations. On RustingStrata it's rhodes.temperature and friends in the model's strata-models.ini section;
+    /// on llama.cpp it's the sampling flags in its models.ini preset (temp, top-p, top-k, min-p, presence-penalty,
+    /// repeat-penalty), which would otherwise be overridden by the presets Rhodes sends with every request.
     /// </summary>
-    public IReadOnlyDictionary<string, double>? SamplingOverride => engineManager.IsStrata && engineManager.CurrentStrataModel?.Sampling is { Count: > 0 } modelSampling ? modelSampling : null;
+    public IReadOnlyDictionary<string, double>? SamplingOverride
+    {
+        get
+        {
+            if (engineManager.IsStrata)
+            {
+                return engineManager.CurrentStrataModel?.Sampling is { Count: > 0 } strataSampling ? strataSampling : null;
+            }
 
-    public string RequestModelName => engineManager.IsStrata ? engineManager.CurrentStrataModel?.ServedName ?? "" : CurrentModel;
+            if (engineManager.IsPolyStrata)
+            {
+                return engineManager.CurrentEngine?.Sampling is { Count: > 0 } polySampling ? polySampling : null;
+            }
+
+            return CurrentEntry is { } routerEntry && ReadSampling(routerEntry.Arguments) is { Count: > 0 } presetSampling ? presetSampling : null;
+        }
+    }
+
+    // llama-server's sampling flags and the request fields they correspond to.
+    private static readonly Dictionary<string, string> SamplingFlags = new(StringComparer.Ordinal)
+    {
+        ["--temp"] = "temperature",
+        ["--temperature"] = "temperature",
+        ["--top-p"] = "top_p",
+        ["--top-k"] = "top_k",
+        ["--min-p"] = "min_p",
+        ["--presence-penalty"] = "presence_penalty",
+        ["--repeat-penalty"] = "repeat_penalty",
+    };
+
+    private static Dictionary<string, double> ReadSampling(IReadOnlyList<string> launchArguments)
+    {
+        var sampling = new Dictionary<string, double>();
+        for (var argumentIndex = 0; argumentIndex < launchArguments.Count - 1; argumentIndex++)
+        {
+            if (SamplingFlags.TryGetValue(launchArguments[argumentIndex], out var requestField) && double.TryParse(launchArguments[argumentIndex + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var samplingValue))
+            {
+                sampling[requestField] = samplingValue;
+            }
+        }
+
+        return sampling;
+    }
+
+    public string RequestModelName => engineManager.IsStrata ? engineManager.CurrentStrataModel?.ServedName ?? "" : engineManager.IsPolyStrata ? engineManager.PolyStrataServedName ?? CurrentModel : CurrentModel;
 
     /// <summary>
     /// True once /models answered with router-style entries (or RustingStrata's models file lists models);
@@ -156,7 +205,7 @@ public sealed class ModelManager
     /// engines.ini, and last Chat:ContextTokens. Has to match what the server really allocates, or compaction starts too late.
     /// </summary>
     public int ContextTokens => CurrentEntry?.ContextTokens
-        ?? (engineManager.IsStrata ? engineManager.ServedContextTokens : null)
+        ?? (engineManager.CurrentEngine?.ServesOneModel == true ? engineManager.ServedContextTokens : null)
         ?? engineManager.CurrentEngine?.ContextTokens
         ?? FallbackContextTokens;
 
@@ -178,9 +227,9 @@ public sealed class ModelManager
     /// </summary>
     public async Task<IReadOnlyList<RouterModel>?> RefreshAsync(CancellationToken cancellationToken)
     {
-        if (engineManager.IsStrata)
+        if (engineManager.IsStrata || engineManager.IsPolyStrata)
         {
-            var strataModels = ListStrataModels();
+            var strataModels = engineManager.IsStrata ? ListStrataModels() : ListPolyStrataModel();
             lock (stateLock)
             {
                 knownModels = strataModels;
@@ -244,6 +293,12 @@ public sealed class ModelManager
             return modelId == CurrentModel && !isRunningCurrent ? engineManager.RequestStart() : engineManager.RequestStrataModel(modelId);
         }
 
+        if (engineManager.IsPolyStrata)
+        {
+            // PolyStrata serves the one model its setup installed: LOAD starts its server.
+            return modelId == CurrentModel ? engineManager.RequestStart() : $"PolyStrata only serves {CurrentModel}. Run its setup to install another model.";
+        }
+
         if (KnownModels.All(model => model.Id != modelId))
         {
             return $"llama-server has no model called \"{modelId}\". The names are the [sections] in models.ini.";
@@ -284,9 +339,9 @@ public sealed class ModelManager
     /// </summary>
     public async Task<string?> UnloadAsync(string modelId, CancellationToken cancellationToken)
     {
-        if (engineManager.IsStrata)
+        if (engineManager.IsStrata || engineManager.IsPolyStrata)
         {
-            // RustingStrata serves one model per server, so unloading it stops the server.
+            // RustingStrata and PolyStrata serve one model per server, so unloading it stops the server.
             return engineManager.RequestStop();
         }
 
@@ -379,6 +434,25 @@ public sealed class ModelManager
                 EngineCatalog.ToFlags(strataModel.Arguments).ToList(),
                 EngineManager.IsCalibrated(strataModel)))
             .ToList();
+    }
+
+    /// <summary>
+    /// PolyStrata's one model, with its state taken from the engine.
+    /// </summary>
+    private IReadOnlyList<RouterModel> ListPolyStrataModel()
+    {
+        if (engineManager.CurrentEngine is not { Kind: EngineKinds.PolyStrata } polyEngine)
+        {
+            return [];
+        }
+
+        var modelState = engineManager.State switch
+        {
+            EngineStates.Running => RouterModelStates.Loaded,
+            EngineStates.Starting => RouterModelStates.Loading,
+            _ => RouterModelStates.Unloaded,
+        };
+        return [new RouterModel(engineManager.PolyStrataModelName, modelState, null, engineManager.ServedContextTokens ?? polyEngine.ContextTokens, polyEngine.HasVision, [])];
     }
 
     private void SetKnownModels(IReadOnlyList<RouterModel> routerModels, bool isRouter)

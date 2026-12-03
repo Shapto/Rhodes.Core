@@ -1008,6 +1008,9 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 announceReplyIfHidden('Needs your OK: ' + approval.title);
                 break;
             }
+            case 'approval-timeout':
+                markApprovalTimedOut(closureMessage, chatEvent.text);
+                break;
             case 'attachments':
                 if (userMessage.attachmentRow) userMessage.attachmentRow.remove();
                 userMessage.messageElement.attachments = JSON.parse(chatEvent.text);

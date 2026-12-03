@@ -27,7 +27,9 @@ namespace Rhodes.Core.Tools
         public string Description =>
         "Search your long-term memory of Shapto by keywords. Use when they refer to something from before, " +
         "or you need a fact about them or their projects that isn't in this conversation. " +
-        "Not for general knowledge or anything current; use web_search for that.";
+        "Not for general knowledge or anything current; use web_search for that. " +
+        "Memories are how things were when they were saved: for how Shapto's code, Rhodes or a setup works now, " +
+        "search_knowledge first (it holds current copies of his repos). Archived memories were replaced or contradicted; they're history.";
 
         public JsonObject ParametersSchema => new()
         {
@@ -68,10 +70,12 @@ namespace Rhodes.Core.Tools
             }
 
             var candidateCount = typeFilter is null ? limit : limit * 4;
+            // Archived memories still show (they're history she may be asked about), but after the current ones.
             var foundMemories = memoryRanker.Rank(query, candidateCount, includeArchive: true, countAsAccess: false)
                 .Select(rankedMemory => rankedMemory.Memory)
                 .Where(memory => typeFilter is null || memory.Type == typeFilter)
                 .Take(limit)
+                .OrderBy(memory => memory.Type == MemoryTypes.Archive)
                 .ToList();
 
             if (foundMemories.Count == 0)
@@ -86,7 +90,8 @@ namespace Rhodes.Core.Tools
             foreach (var memory in foundMemories)
             {
                 var shownContent = (memory.Content.Length > MaximumContentCharacters ? memory.Content[..MaximumContentCharacters] + "…" : memory.Content).Replace("<think>", "[think tag]").Replace("</think>", "[think tag]");
-                builder.AppendLine($"- [{memory.Type}, saved {memory.CreatedAt:yyyy-MM-dd}, id {memory.Id}] {shownContent}");
+                var archivedNote = memory.Type == MemoryTypes.Archive ? " · replaced or outdated, history only" : "";
+                builder.AppendLine($"- [{memory.Type}, saved {memory.CreatedAt:yyyy-MM-dd} ({ToolAge.Describe(memory.CreatedAt)}){archivedNote}, id {memory.Id}] {shownContent}");
             }
 
             return Task.FromResult(builder.ToString());

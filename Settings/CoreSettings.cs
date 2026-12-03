@@ -32,6 +32,15 @@ public sealed class CoreSettings
         new(ReviewModes.SettingKey, "Review (new chats)", SettingKinds.Choice,
             "The extra passes after her answer: Little Handy's code review and fact check, and the answer check. Off never, auto only when something is unproven (files changed with nothing run after, or code named that no tool showed), on always. Each chat can pick its own with the REVIEW buttons.",
             Live: true, ReviewModes.Auto, ReviewModes.All),
+        new(ThinkingEffortSettings.LightSettingKey, "Effort at THINK light", SettingKinds.Choice,
+            "Reasoning effort asked for at the light thinking level (AUTO picks it for short questions). Models with effort levels (Inkling 2, Qwen3.8-Flash-Next) think less or more with it; others ignore it. default sends nothing.",
+            Live: true, "low", ThinkingEffortSettings.Choices),
+        new(ThinkingEffortSettings.FullSettingKey, "Effort at THINK on", SettingKinds.Choice,
+            "Reasoning effort asked for at the full thinking level (THINK ON, and AUTO for longer questions).",
+            Live: true, "high", ThinkingEffortSettings.Choices),
+        new(ThinkingEffortSettings.CodeSettingKey, "Effort at THINK code", SettingKinds.Choice,
+            "Reasoning effort asked for at the code thinking level (THINK CODE, and once she edits or builds code). xhigh and max exist on some models only.",
+            Live: true, "high", ThinkingEffortSettings.Choices),
         new(ModelManager.VisionSettingKey, "Vision", SettingKinds.Choice,
             "Send attached images to the model. Auto turns it on when the model's preset in models.ini loads an mmproj file.",
             Live: true, VisionModes.Auto, [VisionModes.Auto, VisionModes.On, VisionModes.Off]),
@@ -59,10 +68,10 @@ public sealed class CoreSettings
         // The model server's address now lives per engine in Data/engines.ini (see the ENGINE panel).
         new(Rhodes.Core.Tools.HavenConnection.HostSettingKey, "haven address", SettingKinds.Text,
             "haven's host name or IP for Closure's haven tools (SSH with this computer's existing key).",
-            Live: true, "haven"),
+            Live: true, "192.168.1.180"),
         new(Rhodes.Core.Tools.HavenConnection.UserSettingKey, "haven user", SettingKinds.Text,
-            "Your account name on haven. Empty means the same name as here (or what ~/.ssh/config says).",
-            Live: true, ""),
+            "Your account name on haven.",
+            Live: true, "shapto"),
         new(Rhodes.Core.Tools.HavenConnection.PortSettingKey, "haven SSH port", SettingKinds.Text,
             "Empty means 22 (or what ~/.ssh/config says).",
             Live: true, ""),
@@ -75,10 +84,12 @@ public sealed class CoreSettings
     private readonly IConfiguration startupConfiguration;
     private readonly ModelManager modelManager;
     private readonly ReviewDefaults reviewDefaults;
+    private readonly ThinkingEffortSettings thinkingEffortSettings;
     private readonly ILogger<CoreSettings> logger;
 
-    public CoreSettings(LocalSettingsFile localSettingsFile, IConfiguration startupConfiguration, ModelManager modelManager, ReviewDefaults reviewDefaults, ILogger<CoreSettings> logger)
+    public CoreSettings(LocalSettingsFile localSettingsFile, IConfiguration startupConfiguration, ModelManager modelManager, ReviewDefaults reviewDefaults, ThinkingEffortSettings thinkingEffortSettings, ILogger<CoreSettings> logger)
     {
+        this.thinkingEffortSettings = thinkingEffortSettings;
         this.reviewDefaults = reviewDefaults;
         this.localSettingsFile = localSettingsFile;
         this.startupConfiguration = startupConfiguration;
@@ -193,6 +204,11 @@ public sealed class CoreSettings
                 break;
             case ReviewModes.SettingKey:
                 reviewDefaults.Mode = settingText;
+                break;
+            case ThinkingEffortSettings.LightSettingKey:
+            case ThinkingEffortSettings.FullSettingKey:
+            case ThinkingEffortSettings.CodeSettingKey:
+                thinkingEffortSettings.Set(settingKey, settingText);
                 break;
             case ModelManager.ContextSettingKey:
                 modelManager.FallbackContextTokens = (int)double.Parse(settingText, CultureInfo.InvariantCulture);

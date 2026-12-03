@@ -113,6 +113,12 @@ builder.Services.AddSingleton(localSettingsFile);
 // The review mode new chats start with (the extra passes after her answer; see ReviewModes). Each chat can pick its own.
 builder.Services.AddSingleton(new ReviewDefaults(builder.Configuration[ReviewModes.SettingKey]));
 
+// The reasoning effort each THINK level asks for (models with effort levels use it; the rest ignore it).
+builder.Services.AddSingleton(new ThinkingEffortSettings(
+    builder.Configuration[ThinkingEffortSettings.LightSettingKey],
+    builder.Configuration[ThinkingEffortSettings.FullSettingKey],
+    builder.Configuration[ThinkingEffortSettings.CodeSettingKey]));
+
 // The model engines (llama.cpp, RustingStrata) from Data/engines.ini: which one runs, and starting and stopping its
 // server. The first engines.ini takes llama.cpp's address from the old LmStudio:BaseUrl setting.
 builder.Services.AddSingleton(new Rhodes.Core.Engines.EngineCatalog(rhodesDataFolder ?? dataFolder, builder.Configuration["LmStudio:BaseUrl"]));
@@ -136,11 +142,13 @@ builder.Services.AddSingleton(serviceProvider => new Rhodes.Core.Settings.CoreSe
     builder.Configuration,
     serviceProvider.GetRequiredService<ModelManager>(),
     serviceProvider.GetRequiredService<ReviewDefaults>(),
+    serviceProvider.GetRequiredService<ThinkingEffortSettings>(),
     serviceProvider.GetRequiredService<ILogger<Rhodes.Core.Settings.CoreSettings>>()));
 
 builder.Services.AddSingleton(serviceProvider => new LmStudioClient(
     serviceProvider.GetRequiredService<Rhodes.Core.Engines.EngineManager>(),
     serviceProvider.GetRequiredService<ModelManager>(),
+    serviceProvider.GetRequiredService<ThinkingEffortSettings>(),
     builder.Configuration["LmStudio:ApiKey"],
     serviceProvider.GetRequiredService<ILogger<LmStudioClient>>()));
 
@@ -399,7 +407,7 @@ app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, Conversa
     return Results.Ok(new { conversationId = conversation.Id, turnResult });
 });
 
-app.MapPost("/chat/stream", async (ChatRequest chatRequest, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, RunningTurns runningTurns, IHostApplicationLifetime applicationLifetime, HttpContext httpContext, CancellationToken cancellationToken) =>
+app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelManager, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, RunningTurns runningTurns, IHostApplicationLifetime applicationLifetime, HttpContext httpContext, CancellationToken cancellationToken) =>
 {
     using var chatActivity = activityTracker.BeginChat();
     httpContext.Response.ContentType = "text/event-stream";
@@ -466,19 +474,19 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ChatLoop chatLoop, C
         // Compaction normally runs after a reply; this catches a chat that grew past the limit in a turn that failed.
         if (await conversationCompactor.CompactIfNeededAsync(conversation, statusText => SendAsync(new { type = "status", text = statusText }), turnToken))
         {
-            await SendAsync(new { type = "compacted", text = conversation.Title, contextTokens = conversation.LastContextTokens, contextLimit = contextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation) });
+            await SendAsync(new { type = "compacted", text = conversation.Title, contextTokens = conversation.LastContextTokens, contextLimit = modelManager.ContextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation) });
         }
 
         var userMessageIndex = conversation.Messages.Count;
         var turnResult = await chatLoop.RunTurnAsync(conversation, messageText, attachmentIds, chatRequest.Client ?? "test page", chatRequest.Thinking ?? "auto", chatEvent => SendAsync(chatEvent), turnToken);
         turnFinished = true;
-        await SendAsync(new { type = "done", text = $"{turnResult.ElapsedSeconds:F1} s", userMessageIndex, replyMessageIndex = conversation.Messages.Count - 1, contextTokens = conversation.LastContextTokens, contextLimit = contextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation), statistics = turnResult.Statistics, sentAt = DateTimeOffset.Now });
+        await SendAsync(new { type = "done", text = $"{turnResult.ElapsedSeconds:F1} s", userMessageIndex, replyMessageIndex = conversation.Messages.Count - 1, contextTokens = conversation.LastContextTokens, contextLimit = modelManager.ContextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation), statistics = turnResult.Statistics, sentAt = DateTimeOffset.Now });
 
         // The model title comes later, once I'm quiet (ChatTitlingService), so it doesn't wipe the cache mid-chat.
         var compacted = await conversationCompactor.CompactIfNeededAsync(conversation, statusText => TrySendAsync(new { type = "status", text = statusText }), CancellationToken.None);
         if (compacted)
         {
-            await TrySendAsync(new { type = "compacted", text = conversation.Title, contextTokens = conversation.LastContextTokens, contextLimit = contextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation) });
+            await TrySendAsync(new { type = "compacted", text = conversation.Title, contextTokens = conversation.LastContextTokens, contextLimit = modelManager.ContextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation) });
         }
     }
     catch (Exception exception) when (exception is not OperationCanceledException)
@@ -596,8 +604,9 @@ app.MapGet("/chats/{conversationId}/compaction", (string conversationId, Convers
         ? Results.Ok(new { conversation.Summary, conversation.SummaryCoversThrough, conversation.ToolResultsCollapsedBefore, conversation.LastContextTokens, MessageCount = conversation.Messages.Count })
         : Results.NotFound());
 
-app.MapGet("/chats/{conversationId}", (string conversationId, ConversationManager conversationManager) =>
-    conversationManager.Get(conversationId) is { } conversation ? Results.Ok(ConversationManager.ToView(conversation, contextTokens)) : Results.NotFound());
+// The context limit shown is the current model's (its ctx-size or ctx), the same number compaction plans with.
+app.MapGet("/chats/{conversationId}", (string conversationId, ConversationManager conversationManager, ModelManager modelManager) =>
+    conversationManager.Get(conversationId) is { } conversation ? Results.Ok(ConversationManager.ToView(conversation, modelManager.ContextTokens)) : Results.NotFound());
 
 app.MapGet("/memory/list", (string? type, string? search, string? sort, int? offset, int? limit, MemoryStore store) =>
 {

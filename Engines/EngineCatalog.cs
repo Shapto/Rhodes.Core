@@ -6,6 +6,7 @@ public static class EngineKinds
 {
     public const string LlamaCpp = "llama.cpp";
     public const string RustingStrata = "rustingstrata";
+    public const string PolyStrata = "polystrata";
 
     public static string? Parse(string? kindText)
     {
@@ -13,6 +14,7 @@ public static class EngineKinds
         {
             "llama.cpp" or "llamacpp" or "llama-server" => LlamaCpp,
             "rustingstrata" or "strata" or "rusting-strata" => RustingStrata,
+            "polystrata" or "poly-strata" => PolyStrata,
             _ => null,
         };
     }
@@ -30,6 +32,9 @@ public static class ThinkingStyles
 
 /// <summary>
 /// One model engine from engines.ini: where its server listens, how Rhodes starts it, and its own settings.
+/// PolyStrata serves the one model its run script was set up with, so its model settings live in the engine's
+/// own section: ModelName, Sampling and HasVision. ProcessPattern finds a copy Rhodes didn't start by its command
+/// line (pgrep -f), for servers whose program name (python3) says nothing.
 /// </summary>
 public sealed record EngineDefinition(
     string Name,
@@ -46,7 +51,11 @@ public sealed record EngineDefinition(
     string ThinkingStyle,
     string ProcessName,
     IReadOnlyDictionary<string, string> Environment,
-    string? NvrtcFolder)
+    string? NvrtcFolder,
+    string? ModelName,
+    IReadOnlyDictionary<string, double> Sampling,
+    bool HasVision,
+    string? ProcessPattern)
 {
     /// <summary>
     /// The server address without /v1, where /health, /props and the router's /models live.
@@ -73,6 +82,12 @@ public sealed record EngineDefinition(
     }
 
     public bool CanStart => Kind == EngineKinds.RustingStrata || !string.IsNullOrWhiteSpace(Command);
+
+    /// <summary>
+    /// RustingStrata and PolyStrata run one model per server, so Rhodes starts and stops the server instead of
+    /// asking a router to load and unload models.
+    /// </summary>
+    public bool ServesOneModel => Kind is EngineKinds.RustingStrata or EngineKinds.PolyStrata;
 }
 
 /// <summary>
@@ -147,7 +162,7 @@ public sealed class EngineCatalog
             var kind = EngineKinds.Parse(engineSection.Get("type"));
             if (kind is null)
             {
-                problems.Add($"[{engineSection.Name}] needs type = llama.cpp or type = rustingstrata");
+                problems.Add($"[{engineSection.Name}] needs type = llama.cpp, rustingstrata or polystrata");
                 continue;
             }
 
@@ -161,12 +176,16 @@ public sealed class EngineCatalog
             var command = engineSection.Get("command");
             var executable = engineSection.Get("executable") ?? "rustingstrata";
             var processName = engineSection.Get("process-name") ?? Path.GetFileNameWithoutExtension(kind == EngineKinds.LlamaCpp ? FirstWord(command) ?? "llama-server" : executable);
+            // PolyStrata reads llama.cpp's fields (reasoning_budget_tokens, return_progress), so it thinks like llama.cpp.
             var thinkingStyle = engineSection.Get("thinking-style")?.Trim().ToLowerInvariant() switch
             {
                 "llama.cpp" => ThinkingStyles.LlamaCpp,
                 "rustingstrata" => ThinkingStyles.RustingStrata,
-                _ => kind == EngineKinds.LlamaCpp ? ThinkingStyles.LlamaCpp : ThinkingStyles.RustingStrata,
+                _ => kind == EngineKinds.RustingStrata ? ThinkingStyles.RustingStrata : ThinkingStyles.LlamaCpp,
             };
+            // PolyStrata's server is python3 running terminal/serve/server.py, so it's found by that path, not a program name.
+            var processPattern = engineSection.Get("process-match") is { Length: > 0 } configuredPattern ? configuredPattern : kind == EngineKinds.PolyStrata ? "terminal/serve/server.py" : null;
+            var engineSampling = ReadSampling(engineSection, problems);
             // env.NAME = value sets an environment variable for this engine's server; $ROOT is the RhodesIsland folder.
             var engineEnvironment = engineSection.Values
                 .Where(pair => pair.Key.StartsWith("env.", StringComparison.OrdinalIgnoreCase))
@@ -180,13 +199,17 @@ public sealed class EngineCatalog
                 engineSection.Get("arguments") ?? (kind == EngineKinds.RustingStrata ? "--gpu" : ""),
                 engineSection.Get("models-folder") is { Length: > 0 } modelsFolder ? ResolvePath(modelsFolder) : null,
                 kind == EngineKinds.RustingStrata ? ResolvePath(engineSection.Get("models") ?? Path.Combine("Data", StrataModelsFileName)) : null,
-                ResolvePath(engineSection.Get("log") ?? Path.Combine("Logs", kind == EngineKinds.LlamaCpp ? "llama-server.log" : "rustingstrata.log")),
+                ResolvePath(engineSection.Get("log") ?? Path.Combine("Logs", kind switch { EngineKinds.LlamaCpp => "llama-server.log", EngineKinds.PolyStrata => "polystrata.log", _ => "rustingstrata.log" })),
                 ResolvePath(engineSection.Get("working-folder") ?? "."),
                 int.TryParse(engineSection.Get("context-tokens"), out var contextTokens) && contextTokens > 0 ? contextTokens : null,
                 thinkingStyle,
                 processName,
                 engineEnvironment,
-                kind == EngineKinds.RustingStrata ? ResolvePath(engineSection.Get("nvrtc-folder") ?? "nvrtc") : null));
+                kind == EngineKinds.RustingStrata ? ResolvePath(engineSection.Get("nvrtc-folder") ?? "nvrtc") : null,
+                engineSection.Get("model") is { Length: > 0 } modelName ? modelName.Trim() : null,
+                engineSampling,
+                string.Equals(engineSection.Get("vision"), "true", StringComparison.OrdinalIgnoreCase),
+                processPattern));
         }
 
         var strataModels = new List<StrataModel>();
@@ -209,22 +232,16 @@ public sealed class EngineCatalog
 
                     var arguments = new List<KeyValuePair<string, string>>();
                     var environment = new Dictionary<string, string>();
-                    var sampling = new Dictionary<string, double>();
+                    var sampling = ReadSampling(modelSection, problems);
                     foreach (var (settingKey, settingValue) in modelSection.Values)
                     {
                         if (settingKey.StartsWith("rhodes.", StringComparison.OrdinalIgnoreCase))
                         {
-                            // Settings for Rhodes itself, not flags for the server: the sampling Closure's requests use.
-                            if (SamplingKeys.TryGetValue(settingKey[7..], out var requestField) && double.TryParse(settingValue, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var samplingValue))
-                            {
-                                sampling[requestField] = samplingValue;
-                            }
-                            else
-                            {
-                                problems.Add($"[{modelSection.Name}] has {settingKey} = {settingValue}, which Rhodes doesn't know (sampling keys: {string.Join(", ", SamplingKeys.Keys.Select(key => "rhodes." + key))})");
-                            }
+                            // Settings for Rhodes itself (read above), not flags for the server.
+                            continue;
                         }
-                        else if (settingKey.StartsWith("env.", StringComparison.OrdinalIgnoreCase))
+
+                        if (settingKey.StartsWith("env.", StringComparison.OrdinalIgnoreCase))
                         {
                             environment[settingKey[4..]] = ExpandRoot(settingValue);
                         }
@@ -252,6 +269,28 @@ public sealed class EngineCatalog
         }
 
         return new EngineCatalogSnapshot(engines, strataModels, problems.Count == 0 ? null : string.Join("; ", problems));
+    }
+
+    /// <summary>
+    /// rhodes.temperature and friends in a section: the sampling Closure's requests use with that model.
+    /// Unknown rhodes. keys are reported as problems.
+    /// </summary>
+    private static Dictionary<string, double> ReadSampling(IniSection section, List<string> problems)
+    {
+        var sampling = new Dictionary<string, double>();
+        foreach (var (settingKey, settingValue) in section.Values.Where(pair => pair.Key.StartsWith("rhodes.", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (SamplingKeys.TryGetValue(settingKey[7..], out var requestField) && double.TryParse(settingValue, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var samplingValue))
+            {
+                sampling[requestField] = samplingValue;
+            }
+            else
+            {
+                problems.Add($"[{section.Name}] has {settingKey} = {settingValue}, which Rhodes doesn't know (sampling keys: {string.Join(", ", SamplingKeys.Keys.Select(key => "rhodes." + key))})");
+            }
+        }
+
+        return sampling;
     }
 
     /// <summary>
@@ -390,7 +429,7 @@ public sealed class EngineCatalog
                 ; (in commands it's an environment variable, so the shell expands it).
                 ;
                 ; Keys:
-                ;   type            llama.cpp or rustingstrata
+                ;   type            llama.cpp, rustingstrata or polystrata
                 ;   url             where the server listens, ending in /v1
                 ;   context-tokens  context Closure plans with when the model doesn't say (else the home page setting)
                 ;   thinking-style  llama.cpp or rustingstrata: which request fields carry the thinking budget
@@ -424,6 +463,18 @@ public sealed class EngineCatalog
                 ; Where relative model paths in that file point: the same Models folder models.ini uses.
                 models-folder = Models
                 log = Logs/rustingstrata.log
+
+                ; PolyStrata (github.com/simplexai-labs/PolyStrata) serves the one model its setup installed. Install it
+                ; outside RhodesIsland, then point command at the run script setup wrote. Remove the ; to use it.
+                ; [PolyStrata]
+                ; type = polystrata
+                ; url = http://127.0.0.1:8080/v1
+                ; command = ~/PolyStrata/terminal/run-inkling-iq3_s.sh
+                ; model = inkling-2-mini
+                ; rhodes.temperature = 1.0
+                ; rhodes.top-p = 1.0
+                ; rhodes.min-p = 0.0
+                ; log = Logs/polystrata.log
                 """ + Environment.NewLine);
         }
 

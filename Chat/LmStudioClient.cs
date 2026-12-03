@@ -20,6 +20,7 @@ public sealed class LmStudioClient
     private readonly HttpClient httpClient;
     private readonly EngineManager engineManager;
     private readonly ModelManager modelManager;
+    private readonly ThinkingEffortSettings thinkingEffortSettings;
     private readonly ILogger<LmStudioClient> logger;
 
     private const int MinimumTokensForSpeed = 16;
@@ -83,8 +84,9 @@ public sealed class LmStudioClient
 
     public double? LastTokensPerSecond { get; private set; }
 
-    public LmStudioClient(EngineManager engineManager, ModelManager modelManager, string? apiKey, ILogger<LmStudioClient> logger)
+    public LmStudioClient(EngineManager engineManager, ModelManager modelManager, ThinkingEffortSettings thinkingEffortSettings, string? apiKey, ILogger<LmStudioClient> logger)
     {
+        this.thinkingEffortSettings = thinkingEffortSettings;
         // No base address: the URL follows the active engine (engineManager.BaseUrl) on every request.
         var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) };
         httpClient = new HttpClient(handler)
@@ -146,6 +148,13 @@ public sealed class LmStudioClient
                 ThinkingLevel.Code => CodeThinkingBudget,
                 _ => FullThinkingBudget,
             };
+            // The THINK level's effort, for models with effort levels; the budget below still caps the length either way.
+            if (thinkingEffortSettings.ForLevel(thinkingLevel) is { } reasoningEffort)
+            {
+                requestBody["reasoning_effort"] = reasoningEffort;
+                requestBody["chat_template_kwargs"] = new JsonObject { ["reasoning_effort"] = reasoningEffort };
+            }
+
             if (engineManager.ThinkingStyle == ThinkingStyles.RustingStrata)
             {
                 // RustingStrata ends the thinking block itself once thinking_budget tokens are used; it has no budget message.

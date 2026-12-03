@@ -25,7 +25,7 @@ namespace Rhodes.Core.Tools
 
         public string Description =>
             "Search Shapto's knowledge library: reference material kept on this machine. Collections: RimWorld (decompiled 1.6 source, Def XML, modding docs), " +
-            "Repos (Shapto's own repositories), DotNet (C#/.NET docs), Lore (Arknights and Limbus Company pages). " +
+            "Repos (Shapto's own repositories, refreshed from GitHub when the core starts: the most current source for how his code and Rhodes work), DotNet (C#/.NET docs), Lore (Arknights and Limbus Company pages). " +
             "Check here before you state how RimWorld, .NET or Shapto's code works, and before you name a method, class, Def or setting. " +
             "Search with exact names (\"DamageWorker_AddInjury ApplyDamageToPart\") or plain words. Returns up to 8 hits with paths and line numbers; read_knowledge shows the lines.";
 

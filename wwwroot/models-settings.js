@@ -1,5 +1,6 @@
-// Rhodes home page: the ENGINE panel (llama.cpp or RustingStrata, from Data/engines.ini), the MODEL panel (switch
-// Closure's model through llama-server's router mode, or RustingStrata's models file, and calibrate RustingStrata)
+// Rhodes home page: the ENGINE panel (llama.cpp, RustingStrata or PolyStrata, from Data/engines.ini), the MODEL panel
+// (switch Closure's model through llama-server's router mode or RustingStrata's models file, calibrate RustingStrata;
+// PolyStrata serves the one model its setup installed)
 // and the SETTINGS panel. Needs rhodes-common.js loaded first.
 'use strict';
 
@@ -169,12 +170,20 @@ function renderModels(modelState) {
     modelListElement.textContent = '';
     modelHintElement.hidden = true;
     const isStrata = modelState.engineKind === 'rustingstrata';
+    const isPolyStrata = modelState.engineKind === 'polystrata';
+    // Both run one model per server: LOAD starts it, UNLOAD stops it, and nothing else may run while the engine is busy.
+    const servesOneModel = isStrata || isPolyStrata;
 
     if (isStrata && modelState.models.length === 0) {
         modelNoteElement.textContent = 'RustingStrata';
         addElement(modelListElement, 'span', 'readout-empty', 'no models yet');
         modelHintElement.textContent = 'Add a [section] with model = file.gguf to Data/strata-models.ini (the engine\'s models file).';
         modelHintElement.hidden = false;
+        return;
+    }
+    if (isPolyStrata && modelState.models.length === 0) {
+        modelNoteElement.textContent = 'PolyStrata';
+        addElement(modelListElement, 'span', 'readout-empty', 'no model');
         return;
     }
     if (!modelState.reachable) {
@@ -203,8 +212,8 @@ function renderModels(modelState) {
         const actionsElement = addElement(rowElement, 'div', 'model-actions');
         const isLoaded = routerModel.status === 'loaded' || routerModel.status === 'sleeping';
         const isBusy = routerModel.status === 'loading' || routerModel.status === 'downloading' || routerModel.status === 'calibrating';
-        // RustingStrata restarts its server for every switch, so nothing else may run while the engine is busy.
-        const blockedByEngine = isStrata && engineIsBusy;
+        // RustingStrata and PolyStrata restart their server for every start, so nothing else may run while the engine is busy.
+        const blockedByEngine = servesOneModel && engineIsBusy;
         if (!isCurrent || !isLoaded) {
             const useButton = addElement(actionsElement, 'button', 'turn-action', isCurrent ? 'LOAD' : 'USE');
             useButton.type = 'button';
@@ -216,8 +225,8 @@ function renderModels(modelState) {
             const unloadButton = addElement(actionsElement, 'button', 'turn-action', 'UNLOAD');
             unloadButton.type = 'button';
             unloadButton.disabled = modelActionRunning;
-            unloadButton.title = isStrata
-                ? 'Stop RustingStrata and free the GPU. Closure can\'t answer until you press LOAD again.'
+            unloadButton.title = servesOneModel
+                ? 'Stop ' + (isPolyStrata ? 'PolyStrata' : 'RustingStrata') + ' and free the GPU. Closure can\'t answer until you press LOAD again.'
                 : 'Free the GPU. Closure can\'t answer until you press LOAD again.';
             unloadButton.addEventListener('click', () => unloadModel(routerModel.id));
         }
@@ -231,6 +240,7 @@ function renderModels(modelState) {
         if (isCurrent) addElement(actionsElement, 'span', 'model-current-mark label', 'CLOSURE');
     }
 
+    if (isPolyStrata) return;
     if (isStrata) {
         const currentModel = modelState.models.find(routerModel => routerModel.id === modelState.currentModel);
         if (currentModel && currentModel.calibrated === false && engineIsRunning) {

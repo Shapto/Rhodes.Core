@@ -54,6 +54,7 @@ public sealed class EngineManager : IHostedService
     private DateTimeOffset? calibrationStartedAt;
     private string? lastCalibrationResult;
     private string? runningStrataModelId;
+    private string? servedModelName;
 
     public EngineManager(EngineCatalog engineCatalog, string? savedEngineName, string? savedStrataModelId, LocalSettingsFile localSettingsFile, ILogger<EngineManager> logger)
     {
@@ -81,6 +82,19 @@ public sealed class EngineManager : IHostedService
     }
 
     public bool IsStrata => CurrentEngine?.Kind == EngineKinds.RustingStrata;
+
+    public bool IsPolyStrata => CurrentEngine?.Kind == EngineKinds.PolyStrata;
+
+    /// <summary>
+    /// PolyStrata's model as the home page shows it and requests name it: model = from its engines.ini section,
+    /// else the name its /health reported, else the engine's own name.
+    /// </summary>
+    public string PolyStrataModelName => CurrentEngine is { Kind: EngineKinds.PolyStrata } polyEngine ? polyEngine.ModelName ?? servedModelName ?? polyEngine.Name : "";
+
+    /// <summary>
+    /// The name PolyStrata itself lists its model under (from /health), which requests send; null until it answered.
+    /// </summary>
+    public string? PolyStrataServedName => servedModelName;
 
     /// <summary>
     /// The OpenAI base URL of the active engine, ending in /v1.
@@ -135,7 +149,7 @@ public sealed class EngineManager : IHostedService
     public bool IsBusy => State is EngineStates.Starting or EngineStates.Stopping or EngineStates.Calibrating;
 
     /// <summary>
-    /// The context size the running server reported in /props (RustingStrata), or null.
+    /// The context size the running server reported (RustingStrata's or PolyStrata's /props, or PolyStrata's /health), or null.
     /// </summary>
     public int? ServedContextTokens => servedContextTokens;
 
@@ -364,8 +378,8 @@ public sealed class EngineManager : IHostedService
                 runningStrataModelId = CurrentStrataModel?.Id;
                 await ReadServedContextAsync(engine);
             }
-
-            SetState(EngineStates.Running, healthStatus == HttpStatusCode.OK ? "already running" : "already running · loading its model");
+            var modelLoaded = engine.Kind != EngineKinds.PolyStrata || await ReadPolyStrataHealthAsync(engine);
+            SetState(EngineStates.Running, healthStatus == HttpStatusCode.OK && modelLoaded ? "already running" : "already running · loading its model");
             return;
         }
 
@@ -439,9 +453,10 @@ public sealed class EngineManager : IHostedService
 
         if (await ProbeHealthAsync(engine, CancellationToken.None) is not null)
         {
-            foreach (var strayProcess in Process.GetProcessesByName(engine.ProcessName))
+            var strayProcesses = engine.ProcessPattern is { } processPattern ? await FindProcessesByCommandLineAsync(processPattern) : Process.GetProcessesByName(engine.ProcessName);
+            foreach (var strayProcess in strayProcesses)
             {
-                logger.LogInformation("Stopping {ProcessName} (process {ProcessId}), which Rhodes didn't start", engine.ProcessName, strayProcess.Id);
+                logger.LogInformation("Stopping {ProcessName} (process {ProcessId}), which Rhodes didn't start", engine.ProcessPattern ?? engine.ProcessName, strayProcess.Id);
                 await StopGracefullyAsync(strayProcess);
             }
         }
@@ -453,10 +468,11 @@ public sealed class EngineManager : IHostedService
             await Task.Delay(500);
         }
 
-        if (engine.Kind == EngineKinds.RustingStrata)
+        if (engine.ServesOneModel)
         {
             runningStrataModelId = null;
             servedContextTokens = null;
+            servedModelName = null;
         }
 
         if (isActive)
@@ -505,7 +521,9 @@ public sealed class EngineManager : IHostedService
 
         SetState(EngineStates.Starting, strataModel is null ? "starting " + engine.Name : $"starting {engine.Name} · {strataModel.Id}");
         Directory.CreateDirectory(Path.GetDirectoryName(engine.LogPath)!);
-        await File.AppendAllTextAsync(engine.LogPath, $"{Environment.NewLine}===== {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss} started by Rhodes: {commandLine}{Environment.NewLine}");
+        // The environment goes in the log too: settings like STRATA_DS_GPU_FRACTION only show up there.
+        var environmentText = string.Join(", ", environment.Where(pair => pair.Key != "ROOT").Select(pair => pair.Key + "=" + pair.Value));
+        await File.AppendAllTextAsync(engine.LogPath, $"{Environment.NewLine}===== {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss} started by Rhodes: {commandLine}{Environment.NewLine}===== environment: {environmentText}{Environment.NewLine}");
         logger.LogInformation("Starting {Engine}: {CommandLine}", engine.Name, commandLine);
 
         var serverProcess = Process.Start(CreateStartInfo(commandLine, engine, environment)) ?? throw new InvalidOperationException("the server process didn't start");
@@ -531,8 +549,14 @@ public sealed class EngineManager : IHostedService
                 {
                     await ReadServedContextAsync(engine);
                 }
+                else if (engine.Kind == EngineKinds.PolyStrata && !await ReadPolyStrataHealthAsync(engine))
+                {
+                    // PolyStrata's web server can answer before its engine has the model in memory.
+                    SetState(EngineStates.Starting, "loading the model" + (ReadLastLogLine(engine.LogPath) is { } loadingLine ? " · " + loadingLine : ""));
+                    continue;
+                }
 
-                SetState(EngineStates.Running, strataModel is null ? "running" : "running · " + strataModel.Id);
+                SetState(EngineStates.Running, strataModel is not null ? "running · " + strataModel.Id : engine.Kind == EngineKinds.PolyStrata ? "running · " + PolyStrataModelName : "running");
                 return;
             }
 
@@ -628,6 +652,85 @@ public sealed class EngineManager : IHostedService
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
         {
             servedContextTokens = null;
+        }
+    }
+
+    /// <summary>
+    /// Reads PolyStrata's /health: the model it serves, its context, and whether the model is loaded yet.
+    /// Returns true when the model is loaded (or the server doesn't say), false while it's still loading.
+    /// </summary>
+    private async Task<bool> ReadPolyStrataHealthAsync(EngineDefinition engine)
+    {
+        try
+        {
+            using var response = await probeClient.GetAsync(engine.ServerRoot + "/health");
+            if (!response.IsSuccessStatusCode)
+            {
+                return false;
+            }
+
+            var healthJson = JsonNode.Parse(await response.Content.ReadAsStringAsync());
+            if (healthJson?["model"]?.GetValue<string>() is { Length: > 0 } modelName)
+            {
+                servedModelName = modelName;
+            }
+
+            if (healthJson?["max_context"]?.GetValue<int>() is > 0 and var contextTokens)
+            {
+                servedContextTokens = contextTokens;
+            }
+
+            return healthJson?["loaded"]?.GetValue<bool>() ?? true;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Processes whose command line contains the text (pgrep -f), for servers started under a common program name.
+    /// </summary>
+    private static async Task<IReadOnlyList<Process>> FindProcessesByCommandLineAsync(string commandLineText)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return [];
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo("pgrep", ["-f", commandLineText]) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            using var pgrepProcess = Process.Start(startInfo);
+            if (pgrepProcess is null)
+            {
+                return [];
+            }
+
+            var pgrepOutput = await pgrepProcess.StandardOutput.ReadToEndAsync();
+            await pgrepProcess.WaitForExitAsync();
+            var ownProcessId = Environment.ProcessId;
+            var foundProcesses = new List<Process>();
+            foreach (var processIdText in pgrepOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (int.TryParse(processIdText, out var processId) && processId != ownProcessId)
+                {
+                    try
+                    {
+                        foundProcesses.Add(Process.GetProcessById(processId));
+                    }
+                    catch (ArgumentException)
+                    {
+                        // Gone between pgrep and now.
+                    }
+                }
+            }
+
+            return foundProcesses;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return [];
         }
     }
 

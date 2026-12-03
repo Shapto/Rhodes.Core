@@ -25,6 +25,11 @@ public enum ApprovalDecision
     AlwaysAllow,
     Deny,
     Unavailable,
+
+    /// <summary>
+    /// Nobody answered the card in time: Shapto is probably away, which is not the same as a no.
+    /// </summary>
+    TimedOut,
 }
 
 public static class ApprovalCategories
@@ -45,7 +50,7 @@ public interface IApprovalRequired
 
 /// <summary>
 /// Asks Shapto before a tool writes a file, runs a command or goes on the web. The question goes to the open chat page
-/// as an approval card; the tool call waits until they answer (or 10 minutes pass, which counts as no).
+/// as an approval card; the tool call waits until they answer, or until 10 minutes pass (then she's told he's away, not that he said no).
 /// "Always allow" rules are kept in rhodes.db and can be removed on the dashboard.
 /// </summary>
 public sealed class ApprovalService : IDisposable
@@ -112,9 +117,16 @@ public sealed class ApprovalService : IDisposable
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(AnswerTimeout);
-            await using var registration = timeout.Token.Register(() => answer.TrySetResult(ApprovalDecision.Deny));
+            await using var registration = timeout.Token.Register(() => answer.TrySetResult(ApprovalDecision.TimedOut));
             var decision = await answer.Task;
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (decision == ApprovalDecision.TimedOut)
+            {
+                await emitEvent(new ChatEvent("approval-timeout", requestId));
+                logger.LogWarning("Approval {Category} \"{Title}\": nobody answered within {Minutes} minutes; telling her Shapto is away", request.Category, request.Title, AnswerTimeout.TotalMinutes);
+                return decision;
+            }
 
             if (decision == ApprovalDecision.AlwaysAllow)
             {
@@ -153,6 +165,7 @@ public sealed class ApprovalService : IDisposable
         {
             ApprovalDecision.AllowOnce or ApprovalDecision.AlwaysAllow => null,
             ApprovalDecision.Deny => "Error: Shapto said no to this. Don't try it again this turn; carry on without it, or ask them what they'd prefer.",
+            ApprovalDecision.TimedOut => "Error: no answer from Shapto (he's probably away from the chat), so this didn't run. He didn't say no. Don't ask again this turn; carry on without it, and say in your reply what you wanted to run so he can do it when he's back.",
             _ => "Error: this needs Shapto's approval and there's no chat open to ask in. Leave it for when they're back.",
         };
     }

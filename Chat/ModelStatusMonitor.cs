@@ -86,7 +86,7 @@ public sealed class ModelStatusMonitor : BackgroundService
         try
         {
             var routerModels = await modelManager.RefreshAsync(cancellationToken);
-            var (state, detail) = DescribeEngine() ?? (routerModels is { Count: > 0 } && !engineManager.IsStrata ? CheckRouterModel() : await QueryHealthAsync(cancellationToken));
+            var (state, detail) = DescribeEngine() ?? (routerModels is { Count: > 0 } && engineManager.CurrentEngine?.ServesOneModel != true ? CheckRouterModel() : await QueryHealthAsync(cancellationToken));
             if (state != currentStatus.State)
             {
                 logger.LogInformation("Model server is now {State} ({Detail})", state, detail);
@@ -171,7 +171,7 @@ public sealed class ModelStatusMonitor : BackgroundService
             using var response = await healthClient.GetAsync(engineManager.ServerRoot + "/health", cancellationToken);
             if (response.IsSuccessStatusCode)
             {
-                return (ModelStates.Online, engineManager.IsStrata ? "ready · " + modelManager.CurrentModel : "ready");
+                return (ModelStates.Online, engineManager.CurrentEngine?.ServesOneModel == true ? "ready · " + modelManager.CurrentModel : "ready");
             }
 
             if (response.StatusCode == HttpStatusCode.ServiceUnavailable)

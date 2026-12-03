@@ -43,9 +43,9 @@ namespace Rhodes.Core.Tools
             this.startupConfiguration = startupConfiguration;
         }
 
-        public string Host => ReadSetting(HostSettingKey) ?? "haven";
+        public string Host => ReadSetting(HostSettingKey) ?? "192.168.1.180";
 
-        public string? User => ReadSetting(UserSettingKey);
+        public string? User => ReadSetting(UserSettingKey) ?? "shapto";
 
         /// <summary>
         /// How docker is run on haven: "docker" when Shapto's user is in the docker group, or e.g. "sudo -n docker".

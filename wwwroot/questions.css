@@ -171,6 +171,10 @@
         color: var(--danger);
     }
 
+    .approval-card[data-decision="timeout"] .question-card-state {
+        color: var(--warning, var(--text-faint));
+    }
+
 .approval-title {
     font-size: 15px;
     color: var(--text-strong);

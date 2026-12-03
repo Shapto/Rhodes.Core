@@ -833,8 +833,24 @@ public sealed partial class ChatLoop
         }
 
         var tail = trimmedAnswer.Length > AnnouncementTailCharacters ? trimmedAnswer[^AnnouncementTailCharacters..] : trimmedAnswer;
-        return UnfinishedActionPattern().IsMatch(tail);
+        return UnfinishedActionPattern().Matches(tail).Any(match => !IsConditionalOffer(tail, match));
     }
+
+    /// <summary>
+    /// "If anything looks off, tell me and I'll fix it" offers to act later; it doesn't promise to act now.
+    /// Looks at the sentence the match sits in: an if/when/once or a "tell me" / "let me know" before it, or an "if you…" / "if needed"
+    /// after it ("check if the build passed" is still a promise, so a bare "if" after the verb doesn't count).
+    /// </summary>
+    private static bool IsConditionalOffer(string text, Match match)
+    {
+        var sentenceStart = text.LastIndexOfAny(SentenceEnds, Math.Max(match.Index - 1, 0)) + 1;
+        var sentenceEnd = text.IndexOfAny(SentenceEnds, match.Index + match.Length);
+        var beforeMatch = text[sentenceStart..match.Index];
+        var afterMatch = sentenceEnd < 0 ? text[(match.Index + match.Length)..] : text[(match.Index + match.Length)..sentenceEnd];
+        return ConditionPattern().IsMatch(beforeMatch) || OfferRequestPattern().IsMatch(beforeMatch) || ConditionAfterPattern().IsMatch(afterMatch);
+    }
+
+    private static readonly char[] SentenceEnds = ['.', '!', '?', '\n'];
 
     private static string JoinParts(string? firstPart, string secondPart)
     {
@@ -849,6 +865,15 @@ public sealed partial class ChatLoop
 
     [GeneratedRegex(@"\b(?:let me|let's|i'll|i will|i'm going to|going to|time to)\s+(?:\w+\s+){0,3}?(?:check|look|search|fetch|pull|read|open|find|grab|dig|verify|fix|research|browse|try|go through|investigate)\b", RegexOptions.IgnoreCase)]
     private static partial Regex UnfinishedActionPattern();
+
+    [GeneratedRegex(@"\b(?:if|when|whenever|once|unless|in case|should you|should it)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ConditionPattern();
+
+    [GeneratedRegex(@"\b(?:tell me|let me know|say the word|just say|ping me|send me|point me|give me|show me|paste)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex OfferRequestPattern();
+
+    [GeneratedRegex(@"\b(?:if|when|whenever|once|unless)\s+(?:you|needed|necessary|wanted|asked)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ConditionAfterPattern();
 
     /// <summary>
     /// "/quick ..." turns thinking off and "/think ..." forces full thinking; the command itself is removed.

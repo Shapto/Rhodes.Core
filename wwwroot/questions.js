@@ -130,6 +130,7 @@ const approvalCategoryLabels = { web: 'WEB', write: 'FILES', command: 'COMMAND' 
 function addApprovalCard(closureMessage, approval, beforeElement) {
     const cardElement = beforeElement ? createElementBefore(beforeElement, 'div', 'approval-card cut') : addElement(closureMessage.bodyElement, 'div', 'approval-card cut');
     cardElement.dataset.category = approval.category;
+    cardElement.dataset.approvalId = approval.id;
     const headerLine = addElement(cardElement, 'div', 'question-card-header label');
     addElement(headerLine, 'span', null, 'NEEDS YOUR OK · ' + (approvalCategoryLabels[approval.category] || approval.category.toUpperCase()));
     const stateLabel = addElement(headerLine, 'span', 'question-card-state mono', 'she is waiting');
@@ -173,6 +174,18 @@ function addApprovalCard(closureMessage, approval, beforeElement) {
     }
 
     return cardElement;
+}
+
+/**
+ * Nobody answered the card in time: she carried on without it, and was told Shapto is away rather than that he said no.
+ */
+function markApprovalTimedOut(closureMessage, approvalId) {
+    const cardElement = closureMessage.bodyElement.querySelector('.approval-card[data-approval-id="' + CSS.escape(approvalId) + '"]');
+    if (!cardElement || cardElement.classList.contains('answered')) return;
+    cardElement.querySelectorAll('.approval-buttons button').forEach(decisionButton => { decisionButton.disabled = true; });
+    cardElement.querySelector('.question-card-state').textContent = 'TIMED OUT · she carried on without it';
+    cardElement.classList.add('answered');
+    cardElement.dataset.decision = 'timeout';
 }
 
 // ---------- pins ----------
