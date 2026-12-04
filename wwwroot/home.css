@@ -401,3 +401,79 @@ form.start-form {
         .later-list li span:last-child {
             color: var(--text-faint);
         }
+
+/* ---------- SYSTEM panel: vitals and power ---------- */
+
+.vital-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.vital-row {
+    display: grid;
+    grid-template-columns: 38px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+}
+
+.vital-label {
+    font-size: 11px;
+    color: var(--text-faint);
+}
+
+.vital-track {
+    height: 8px;
+    background: var(--ground);
+    border: 1px solid var(--line);
+}
+
+.vital-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.6s ease;
+}
+
+    .vital-fill.warning {
+        background: var(--warning);
+    }
+
+.vital-value {
+    font-size: 11px;
+    color: var(--text-body);
+    white-space: nowrap;
+}
+
+.power-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+}
+
+.power-button {
+    min-height: 32px;
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    letter-spacing: 0.12em;
+    cursor: pointer;
+}
+
+    .power-button:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+    }
+
+    .power-button.danger {
+        border-color: #5a3a3a;
+        color: var(--danger);
+    }
+
+        .power-button.danger:hover {
+            background: #2a1a1a;
+        }
+
+.power-message.error {
+    color: var(--danger);
+}

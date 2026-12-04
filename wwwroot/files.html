@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Files · Rhodes</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="rhodes.css">
+    <link rel="stylesheet" href="home.css">
+    <link rel="stylesheet" href="files.css">
+</head>
+<body>
+    <div class="home">
+        <header class="home-header">
+            <div class="identity">
+                <div class="portrait cut-small label files-portrait" role="img" aria-label="Files">F</div>
+                <div class="identity-text">
+                    <span class="identity-name label">FILES</span>
+                    <span class="identity-line">the Rhodes folders, from any device</span>
+                </div>
+            </div>
+            <nav class="page-switch label" aria-label="Pages">
+                <a href="home.html">HOME</a>
+                <a href="chat.html">CHAT</a>
+                <a href="scratch.html">SCRATCH</a>
+                <a href="files.html" aria-current="page">FILES</a>
+            </nav>
+            <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
+        </header>
+
+        <div class="type-tabs" id="rootTabs" role="tablist" aria-label="Folders"></div>
+
+        <div class="files-grid">
+            <section class="panel accent cut files-browser" id="browserPanel" aria-label="Folder contents">
+                <div class="files-toolbar">
+                    <nav class="breadcrumb mono" id="breadcrumb" aria-label="Path"></nav>
+                    <span class="panel-heading-note mono" id="folderNote"></span>
+                </div>
+                <div class="files-toolbar">
+                    <button type="button" class="turn-action" id="upButton">↑ UP</button>
+                    <button type="button" class="turn-action" id="refreshButton">REFRESH</button>
+                    <button type="button" class="turn-action" id="newFolderButton">NEW FOLDER</button>
+                    <button type="button" class="turn-action" id="uploadButton">UPLOAD</button>
+                    <button type="button" class="turn-action" id="zipButton">DOWNLOAD AS ZIP</button>
+                    <input type="file" id="uploadInput" multiple hidden>
+                    <input type="search" class="memory-search files-filter" id="nameFilter" placeholder="filter names" aria-label="Filter names">
+                </div>
+                <div class="file-list" id="fileList" role="list"><span class="readout-empty">loading…</span></div>
+                <p class="bench-note mono" id="browserMessage" hidden></p>
+                <p class="bench-note mono files-drop-hint">Drop files on this panel to upload them here. Delete moves things to .rhodes-trash in the same folder root.</p>
+            </section>
+
+            <section class="panel cut files-preview" id="previewPanel" aria-label="Preview" hidden>
+                <div class="panel-heading label">
+                    <span id="previewTitle">PREVIEW</span>
+                    <span class="panel-heading-note mono" id="previewNote"></span>
+                </div>
+                <div class="files-toolbar">
+                    <button type="button" class="turn-action" id="previewDownloadButton">DOWNLOAD</button>
+                    <button type="button" class="turn-action" id="previewEarlierButton" hidden>LOAD EARLIER</button>
+                    <button type="button" class="turn-action" id="previewReloadButton">RELOAD</button>
+                    <button type="button" class="turn-action" id="previewCloseButton">CLOSE</button>
+                    <input type="search" class="memory-search files-filter" id="lineFilter" placeholder="only lines containing…" aria-label="Filter lines">
+                </div>
+                <div class="preview-body" id="previewBody"></div>
+            </section>
+        </div>
+    </div>
+
+    <script src="rhodes-common.js"></script>
+    <script src="files.js"></script>
+</body>
+</html>

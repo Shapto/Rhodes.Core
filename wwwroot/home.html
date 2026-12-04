@@ -26,6 +26,8 @@
             <nav class="page-switch label" aria-label="Pages">
                 <a href="home.html" aria-current="page">HOME</a>
                 <a href="chat.html">CHAT</a>
+                <a href="scratch.html">SCRATCH</a>
+                <a href="files.html">FILES</a>
             </nav>
             <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
         </header>
@@ -195,6 +197,21 @@
             </div>
 
             <aside class="home-side">
+                <section class="panel accent cut" aria-labelledby="systemHeading">
+                    <div class="panel-heading label">
+                        <span id="systemHeading">SYSTEM</span>
+                        <span class="panel-heading-note mono" id="systemNote">checking…</span>
+                    </div>
+                    <div class="vital-bars" id="vitalBars"></div>
+                    <dl class="readout-grid" id="systemReadouts"></dl>
+                    <div class="power-row">
+                        <button type="button" class="power-button label" data-power="sleep" title="Suspend the laptop. Wake it with its power button or Wake-on-LAN.">SLEEP</button>
+                        <button type="button" class="power-button label" data-power="reboot" title="Restart the laptop.">RESTART</button>
+                        <button type="button" class="power-button danger label" data-power="poweroff" title="Shut the laptop down.">SHUT DOWN</button>
+                    </div>
+                    <p class="bench-note mono power-message" id="powerMessage" hidden></p>
+                </section>
+
                 <section class="panel cut" aria-labelledby="modulesHeading">
                     <div class="panel-heading label" id="modulesHeading">MODULES</div>
                     <dl class="readout-grid">
@@ -285,5 +302,6 @@
     <script src="heartbeat.js"></script>
     <script src="memory-review.js"></script>
     <script src="models-settings.js"></script>
+    <script src="system-panel.js"></script>
 </body>
 </html>

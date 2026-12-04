@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Scratch · Rhodes</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="rhodes.css">
+    <link rel="stylesheet" href="home.css">
+    <link rel="stylesheet" href="scratch.css">
+</head>
+<body>
+    <div class="scratch-layout">
+        <aside class="scratch-settings" aria-label="Scratch chat settings">
+            <section class="panel accent cut">
+                <div class="panel-heading label">
+                    <span>PERSONA</span>
+                    <span class="panel-heading-note mono">not Closure · nothing is remembered</span>
+                </div>
+                <select class="scratch-input mono" id="personaSelect" aria-label="Saved personas"></select>
+                <label class="scratch-field">
+                    <span class="scratch-field-label mono">name</span>
+                    <input type="text" class="scratch-input mono" id="personaName" maxlength="60" placeholder="who's talking">
+                </label>
+                <label class="scratch-field">
+                    <span class="scratch-field-label mono">system prompt</span>
+                    <textarea class="scratch-input scratch-prompt" id="systemPrompt" rows="10" placeholder="describe the character, the setting, the rules"></textarea>
+                </label>
+                <label class="scratch-field">
+                    <span class="scratch-field-label mono">temperature <span id="temperatureValue">1.00</span></span>
+                    <input type="range" id="temperatureSlider" min="0" max="2" step="0.05" value="1">
+                </label>
+                <div class="scratch-field">
+                    <span class="scratch-field-label mono">thinking</span>
+                    <div class="type-tabs" id="thinkingTabs" role="tablist" aria-label="Thinking">
+                        <button type="button" class="type-tab" role="tab" data-thinking="off" aria-selected="true">OFF</button>
+                        <button type="button" class="type-tab" role="tab" data-thinking="light" aria-selected="false">LIGHT</button>
+                        <button type="button" class="type-tab" role="tab" data-thinking="full" aria-selected="false">FULL</button>
+                    </div>
+                </div>
+                <div class="scratch-buttons">
+                    <button type="button" class="turn-action" id="savePersonaButton">SAVE PERSONA</button>
+                    <button type="button" class="turn-action" id="deletePersonaButton">DELETE</button>
+                </div>
+                <p class="bench-note mono" id="personaMessage" hidden></p>
+            </section>
+
+            <section class="panel cut">
+                <div class="panel-heading label">ENGINE</div>
+                <dl class="readout-grid">
+                    <dt>engine</dt>
+                    <dd id="engineName">—</dd>
+                    <dt>model</dt>
+                    <dd id="engineModel">—</dd>
+                    <dt>context</dt>
+                    <dd id="engineContext">—</dd>
+                    <dt>last reply</dt>
+                    <dd id="lastReplyStatistics">—</dd>
+                </dl>
+                <p class="bench-note mono">Switch engines on the home page. Closure shares the same engine, so one of you waits while the other talks.</p>
+            </section>
+        </aside>
+
+        <main>
+            <header>
+                <div class="identity">
+                    <div class="portrait cut-small label scratch-portrait" id="scratchPortrait" role="img" aria-label="Scratch persona">S</div>
+                    <div class="identity-text">
+                        <span class="identity-name label" id="scratchTitle">SCRATCH</span>
+                        <span class="identity-line" id="scratchLine">throwaway chat · closing the tab forgets it</span>
+                    </div>
+                </div>
+                <nav class="page-switch label" aria-label="Pages">
+                    <a href="home.html">HOME</a>
+                    <a href="chat.html">CHAT</a>
+                    <a href="scratch.html" aria-current="page">SCRATCH</a>
+                    <a href="files.html">FILES</a>
+                </nav>
+                <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
+            </header>
+
+            <section class="conversation cut" aria-label="Scratch conversation">
+                <div id="messages"></div>
+                <p class="readout-empty scratch-empty" id="emptyNote">Pick or write a persona on the left, then say something.</p>
+                <form id="messageForm">
+                    <div class="input-row">
+                        <textarea id="messageInput" rows="1" placeholder="Enter sends, Shift+Enter for a new line"></textarea>
+                        <button type="submit" class="send cut-small label" id="sendButton">SEND</button>
+                        <button type="button" class="stop label" id="stopButton" hidden>STOP</button>
+                    </div>
+                    <div class="scratch-buttons">
+                        <button type="button" class="turn-action" id="clearButton">CLEAR CHAT</button>
+                        <span class="mono bench-meta" id="statusLine"></span>
+                    </div>
+                </form>
+            </section>
+        </main>
+    </div>
+
+    <script src="lib/marked.min.js"></script>
+    <script src="lib/purify.min.js"></script>
+    <script src="rhodes-common.js"></script>
+    <script src="scratch.js"></script>
+</body>
+</html>

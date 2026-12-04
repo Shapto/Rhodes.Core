@@ -48,7 +48,8 @@ builder.Services.AddSingleton<ICoreTool, AskShaptoTool>();
 
 // Her workspace (a sandbox folder for code) and the approval cards that guard writes, commands and the web.
 var dataFolder = Path.GetDirectoryName(databasePath)!;
-builder.Services.AddSingleton(new WorkspaceFolder(builder.Configuration["Workspace:Path"] ?? Path.Combine(dataFolder, "workspace")));
+var workspacePath = builder.Configuration["Workspace:Path"] ?? Path.Combine(dataFolder, "workspace");
+builder.Services.AddSingleton(new WorkspaceFolder(workspacePath));
 builder.Services.AddSingleton(serviceProvider => new ApprovalService(Path.Combine(dataFolder, "rhodes.db"), serviceProvider.GetRequiredService<ILogger<ApprovalService>>()));
 builder.Services.AddSingleton<ICoreTool, ListFilesTool>();
 builder.Services.AddSingleton<ICoreTool, ReadFileTool>();
@@ -74,6 +75,12 @@ builder.Services.AddSingleton<Rhodes.Core.Knowledge.KnowledgeIndexService>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<Rhodes.Core.Knowledge.KnowledgeIndexService>());
 builder.Services.AddSingleton<ICoreTool, SearchKnowledgeTool>();
 builder.Services.AddSingleton<ICoreTool, ReadKnowledgeTool>();
+
+// The home page's SYSTEM panel (vitals and power buttons), the Files page and the scratch chat.
+builder.Services.AddSingleton<Rhodes.Core.SystemControl.PowerControl>();
+builder.Services.AddSingleton(serviceProvider => new Rhodes.Core.SystemControl.SystemStatusReader(dataFolder, serviceProvider.GetRequiredService<Rhodes.Core.SystemControl.PowerControl>()));
+builder.Services.AddSingleton(Rhodes.Core.Files.FileRoots.FromConfiguration(builder.Configuration, Path.GetDirectoryName(dataFolder)!, workspacePath, knowledgeFolder));
+builder.Services.AddSingleton(new Rhodes.Core.Scratch.ScratchPersonaStore(Path.Combine(dataFolder, "scratch-personas.json")));
 
 // Sandboxed Python for her math (see PythonSandbox for the three layers).
 // On Linux, Data/python/python is the wrapper from Setup-Rhodes.sh that runs Python with no network.
@@ -268,6 +275,9 @@ app.UseStaticFiles(new StaticFileOptions
 });
 app.MapGet("/", () => Results.Redirect("/home.html"));
 app.MapGet("/status", (ModelStatusMonitor modelStatusMonitor) => modelStatusMonitor.Current);
+Rhodes.Core.SystemControl.SystemEndpoints.Map(app);
+Rhodes.Core.Files.FileEndpoints.Map(app);
+Rhodes.Core.Scratch.ScratchEndpoints.Map(app);
 
 // Model switching (llama-server router mode, one [section] per model in models.ini, or RustingStrata's models file)
 // and the home page's settings.

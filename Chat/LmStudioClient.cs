@@ -107,8 +107,9 @@ public sealed class LmStudioClient
     /// Streams one completion. onDelta gets each piece of reasoning or content as it arrives
     /// and returns false to stop generation early. Returns the whole assistant message at the end.
     /// Pass null for toolDefinitions to force a plain-text answer.
+    /// samplingAdjustments (e.g. a scratch chat's own temperature) win over both the presets and the model's own sampling.
     /// </summary>
-    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken)
+    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null)
     {
         var requestBody = new JsonObject
         {
@@ -132,6 +133,11 @@ public sealed class LmStudioClient
             _ => ThinkingSampling,
         });
         foreach (var (settingName, settingValue) in sampling)
+        {
+            requestBody[settingName] = settingValue;
+        }
+
+        foreach (var (settingName, settingValue) in samplingAdjustments ?? new Dictionary<string, double>())
         {
             requestBody[settingName] = settingValue;
         }

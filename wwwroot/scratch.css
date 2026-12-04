@@ -1,0 +1,124 @@
+/* Rhodes scratch chat: settings on the left, the conversation on the right. Uses rhodes.css and home.css pieces. */
+
+.scratch-layout {
+    display: grid;
+    grid-template-columns: 320px minmax(0, 1fr);
+    min-height: 100vh;
+}
+
+.scratch-settings {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: 100vh;
+    box-sizing: border-box;
+    padding: 18px 12px;
+    background: var(--sidebar);
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.scratch-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.scratch-field-label {
+    font-size: 11px;
+    color: var(--text-faint);
+}
+
+.scratch-input {
+    min-height: 34px;
+    box-sizing: border-box;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    background: var(--ground);
+    color: var(--text-strong);
+    font-size: 13px;
+}
+
+/* rhodes.css gives every textarea the chat input's size limits; the prompt box gets room. */
+textarea.scratch-prompt {
+    flex: none;
+    min-height: 180px;
+    max-height: 50vh;
+    resize: vertical;
+    font: 13px/1.45 Barlow, sans-serif;
+}
+
+input[type="range"] {
+    accent-color: var(--accent);
+}
+
+.scratch-buttons {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.scratch-empty {
+    text-align: center;
+    padding: 30px 0;
+}
+
+/* The persona isn't Closure, so her picture never shows here. */
+.has-picture-closure .portrait.scratch-portrait {
+    background-image: none;
+    color: var(--accent);
+}
+
+.avatar.persona {
+    background: #1f252b;
+    border-bottom: 2px solid var(--warning);
+    color: var(--warning);
+}
+
+.name.persona {
+    color: var(--warning);
+}
+
+.text.persona {
+    color: var(--text-strong);
+}
+
+    .text.persona.markdown {
+        white-space: normal;
+    }
+
+.message-edit {
+    flex: none;
+    min-height: 120px;
+    max-height: 60vh;
+    resize: vertical;
+}
+
+@media (max-width: 900px) {
+    .scratch-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .scratch-settings {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--line);
+    }
+}
+
+/* The same small notes the home page's workbench uses (workbench.css isn't loaded here). */
+.bench-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-faint);
+}
+
+.bench-meta {
+    font-size: 11px;
+    color: var(--text-faint);
+}

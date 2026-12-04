@@ -89,6 +89,47 @@ The app exposes a broad tool set to the model, including:
 - config based model URL / context token tuning
 - model readiness checks before responding
 
+### Scratch chat, system panel and files
+
+- **Scratch** (`scratch.html`): a throwaway LM Studio–style chat on whichever engine is running, for roleplay or other personas. No memory, no tools, nothing saved on the core; the history lives in the browser tab. Personas (name, system prompt, temperature, thinking) are saved in `Data/scratch-personas.json`.
+- **System panel** (home page): CPU, RAM, VRAM, GPU, disk and battery, plus sleep / restart / shut down buttons (`systemctl`, Linux only).
+- **Files** (`files.html`): browse, preview, upload, download (folders as zip), rename and delete inside a few allowed folder roots. Delete moves things to `.rhodes-trash` inside the same root.
+
+#### Power buttons and polkit
+
+Started from a terminal in the desktop session, `systemctl suspend|reboot|poweroff` is already allowed. When the core runs as a service (outside the session), polkit refuses it; the SYSTEM panel then shows the error. Allow just those three actions for the user the core runs as with `/etc/polkit-1/rules.d/50-rhodes-power.rules`:
+
+```js
+polkit.addRule(function (action, subject) {
+    var powerActions = [
+        "org.freedesktop.login1.suspend",
+        "org.freedesktop.login1.reboot",
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.suspend-multiple-sessions",
+        "org.freedesktop.login1.reboot-multiple-sessions",
+        "org.freedesktop.login1.power-off-multiple-sessions"
+    ];
+    if (subject.user == "sinclair" && powerActions.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});
+```
+
+#### File roots
+
+By default the Files page shows the RhodesIsland folder, Closure's workspace and the knowledge library (read-only). To choose your own, set `Files:Roots` in `Data/appsettings.Local.json` (this replaces the defaults):
+
+```json
+"Files": {
+  "Roots": [
+    { "Name": "RhodesIsland", "Path": "/home/sinclair/RhodesIsland" },
+    { "Name": "Models", "Path": "/home/sinclair/models", "ReadOnly": true }
+  ]
+}
+```
+
+Paths from the browser can't leave their root: `../` and links that point outside are refused.
+
 ## Project structure
 
 - `Approvals/` — approval requests, rule storage, and decision flow
@@ -101,6 +142,9 @@ The app exposes a broad tool set to the model, including:
 - `Workspace/` — workspace folder utilities and file-system operations
 - `Sandbox/` — sandboxed Python execution environment
 - `Security/` — access gate, login, and auth flow
+- `Scratch/` — the scratch chat's endpoints and saved personas
+- `SystemControl/` — the laptop's vitals and the power buttons
+- `Files/` — the Files page: allowed roots, path checks, and file endpoints
 - `Testing/` — behavior test runner and validation tooling
 - `wwwroot/` — static web UI assets (HTML, CSS, JS)
 - `Program.cs` — dependency wiring, route setup, hosted services, and startup

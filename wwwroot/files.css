@@ -1,0 +1,209 @@
+/* Rhodes Files page: a folder list on the left, the preview on the right. Uses rhodes.css and home.css pieces. */
+
+.files-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+}
+
+    .files-grid.previewing {
+        grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    }
+
+@media (max-width: 960px) {
+    .files-grid.previewing {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+.has-picture-closure .portrait.files-portrait {
+    background-image: none;
+    color: var(--accent);
+}
+
+.files-browser.dropping {
+    outline: 2px dashed var(--accent);
+    outline-offset: -6px;
+}
+
+.files-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.files-filter {
+    flex: 1;
+    min-width: 140px;
+    min-height: 26px;
+    padding: 2px 8px;
+    font-size: 12px;
+}
+
+.breadcrumb {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    font-size: 13px;
+    color: var(--text-faint);
+}
+
+    .breadcrumb button {
+        border: 0;
+        background: none;
+        padding: 0 2px;
+        color: var(--text-muted);
+        font: inherit;
+        cursor: pointer;
+    }
+
+        .breadcrumb button:hover {
+            color: var(--accent);
+        }
+
+        .breadcrumb button:last-child {
+            color: var(--text-strong);
+        }
+
+.file-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+}
+
+.file-row {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) 70px 110px auto;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 0 6px;
+    border-bottom: 1px solid var(--line);
+    font: 12px 'JetBrains Mono', monospace;
+    cursor: pointer;
+}
+
+    .file-row:hover {
+        background: var(--panel-raised);
+    }
+
+    .file-row.selected {
+        background: var(--chip);
+        box-shadow: inset 3px 0 0 var(--accent);
+    }
+
+    .file-row.blocked {
+        opacity: 0.45;
+        cursor: not-allowed;
+    }
+
+.file-icon {
+    color: var(--text-faint);
+    text-align: center;
+}
+
+.file-row.folder .file-icon,
+.file-row.folder .file-name {
+    color: var(--accent);
+}
+
+.file-name {
+    color: var(--text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.file-size,
+.file-modified {
+    color: var(--text-faint);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.file-actions {
+    display: flex;
+    gap: 4px;
+    visibility: hidden;
+}
+
+.file-row:hover .file-actions,
+.file-row.selected .file-actions {
+    visibility: visible;
+}
+
+.file-actions .turn-action {
+    min-height: 22px;
+    padding: 0 6px;
+}
+
+/* With the preview open the list is narrow: names get the room, dates go. */
+.files-grid.previewing .file-row {
+    grid-template-columns: 22px minmax(0, 1fr) 70px auto;
+}
+
+.files-grid.previewing .file-modified {
+    display: none;
+}
+
+@media (max-width: 760px) {
+    .file-row,
+    .files-grid.previewing .file-row {
+        grid-template-columns: 22px minmax(0, 1fr) auto;
+    }
+
+    .file-size,
+    .file-modified {
+        display: none;
+    }
+
+    .file-actions {
+        visibility: visible;
+    }
+}
+
+.preview-body {
+    max-height: calc(100vh - 220px);
+    overflow: auto;
+    background: var(--ground);
+    border: 1px solid var(--line);
+}
+
+    .preview-body pre {
+        margin: 0;
+        padding: 10px 12px;
+        font: 12px/1.5 'JetBrains Mono', monospace;
+        color: var(--text-body);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+
+    .preview-body img {
+        display: block;
+        max-width: 100%;
+        margin: 0 auto;
+    }
+
+.preview-line.error-line {
+    color: var(--danger);
+}
+
+.preview-line.warning-line {
+    color: var(--warning);
+}
+
+.preview-empty {
+    padding: 24px;
+    text-align: center;
+}
+
+/* The same small notes the home page's workbench uses (workbench.css isn't loaded here). */
+.bench-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-faint);
+}
