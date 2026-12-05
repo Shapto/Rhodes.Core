@@ -248,6 +248,8 @@ namespace Rhodes.Core.Tools
         {
             var stopwatch = Stopwatch.StartNew();
             var emitEvent = ToolContext.EmitEvent;
+            // What he looks up doesn't count as read by her: she only sees his summary, not the memories.
+            ToolContext.ReadMemoryIds = null;
             var handyTools = serviceProvider.GetServices<ICoreTool>()
                 .Where(coreTool => HandyToolNames.Contains(coreTool.Name))
                 .ToList();

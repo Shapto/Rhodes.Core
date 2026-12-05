@@ -12,6 +12,19 @@
 
         private static readonly AsyncLocal<bool> isTestRun = new();
 
+        private static readonly AsyncLocal<HashSet<string>?> readMemoryIds = new();
+
+        /// <summary>
+        /// Ids of the memories search_memory showed her in this turn. update_memory and forget_memory only take these,
+        /// like Claude's if_version: she can't change a memory she hasn't actually looked at this turn.
+        /// Null outside her own chat turn (heartbeat, workbench, Little Handy), where nothing counts as read.
+        /// </summary>
+        public static HashSet<string>? ReadMemoryIds
+        {
+            get => readMemoryIds.Value;
+            set => readMemoryIds.Value = value;
+        }
+
         /// <summary>
         /// True while a behavior test runs: saves are simulated and nothing is consumed, so tests leave no trace.
         /// </summary>

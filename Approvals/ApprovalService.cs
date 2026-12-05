@@ -37,6 +37,11 @@ public static class ApprovalCategories
     public const string Web = "web";
     public const string Write = "write";
     public const string Command = "command";
+
+    /// <summary>
+    /// Changing or forgetting one of her existing memories. Saving a new one never asks.
+    /// </summary>
+    public const string Memory = "memory";
 }
 
 /// <summary>
@@ -189,6 +194,7 @@ public sealed class ApprovalService : IDisposable
             ApprovalCategories.Web => requestKey.Equals(rule.Key, StringComparison.OrdinalIgnoreCase) || requestKey.EndsWith("." + rule.Key, StringComparison.OrdinalIgnoreCase),
             ApprovalCategories.Command => NormalizeCommand(requestKey).StartsWith(NormalizeCommand(rule.Key), StringComparison.OrdinalIgnoreCase),
             ApprovalCategories.Write => (requestKey + "/").StartsWith(rule.Key.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase),
+            ApprovalCategories.Memory => requestKey == rule.Key,
             _ => false,
         });
     }

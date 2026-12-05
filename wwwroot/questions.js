@@ -120,9 +120,58 @@ function addJournalChip(closureMessage, entryText) {
     chipElement.title = entryText;
 }
 
+// ---------- memory changes ----------
+
+/**
+ * Reads a successful update_memory / forget_memory result ("Changed (change 12). …\nNow reads: …" or
+ * "Forgot (change 12). …\nIt read: …"). Null for errors and anything else.
+ */
+function parseMemoryChange(toolName, resultText) {
+    if (toolName !== 'update_memory' && toolName !== 'forget_memory') return null;
+    const changeMatch = /^(?:Changed|Forgot) \(change (\d+)\)/.exec(String(resultText || ''));
+    if (!changeMatch) return null;
+    const textMatch = /\n(?:Now reads|It read): ([\s\S]*)$/.exec(resultText);
+    return { changeId: changeMatch[1], isForget: toolName === 'forget_memory', memoryText: textMatch ? textMatch[1] : '' };
+}
+
+/**
+ * A chip for a memory she changed or forgot, with UNDO, so a wrong change is noticed and reverted on the spot.
+ * The core refuses an undo that no longer fits (already undone, or the memory was changed again since) and says why.
+ */
+function addMemoryChangeChip(closureMessage, memoryChange) {
+    const chipElement = createElementBefore(closureMessage.workedDetails, 'span', 'memory-chip memory-change-chip');
+    addElement(chipElement, 'span', 'dot', '● ');
+    const labelText = memoryChange.isForget ? 'FORGOT · ' : 'CHANGED MEMORY · ';
+    const shownText = memoryChange.memoryText.length > 90 ? memoryChange.memoryText.slice(0, 90) + '…' : memoryChange.memoryText;
+    const textElement = addElement(chipElement, 'span', null, labelText + shownText);
+    chipElement.title = memoryChange.memoryText;
+    const undoButton = addElement(chipElement, 'button', 'memory-undo mono', 'UNDO');
+    undoButton.type = 'button';
+    undoButton.title = memoryChange.isForget ? 'Bring this memory back' : 'Put the old memory back and drop this one';
+    undoButton.addEventListener('click', async () => {
+        undoButton.disabled = true;
+        try {
+            const response = await fetch('/memory/changes/' + encodeURIComponent(memoryChange.changeId) + '/undo', { method: 'POST' });
+            if (response.ok) {
+                textElement.textContent = 'UNDONE · ' + shownText;
+                chipElement.classList.add('undone');
+                undoButton.remove();
+                return;
+            }
+            const reasonText = (await response.text()).replace(/^"|"$/g, '');
+            undoButton.textContent = 'CAN\'T UNDO';
+            undoButton.title = reasonText || 'The core refused the undo.';
+        } catch {
+            undoButton.disabled = false;
+            undoButton.title = "Couldn't reach the core. Try again.";
+        }
+    });
+    return chipElement;
+}
+
 // ---------- approval cards ----------
 
-const approvalCategoryLabels = { web: 'WEB', write: 'FILES', command: 'COMMAND' };
+const approvalCategoryLabels = { web: 'WEB', write: 'FILES', command: 'COMMAND', memory: 'MEMORY' };
 
 /**
  * A tool waiting for Shapto's OK. The turn is paused on the core until a button is pressed (or 10 minutes pass, which counts as deny).
@@ -137,8 +186,11 @@ function addApprovalCard(closureMessage, approval, beforeElement) {
     addElement(cardElement, 'div', 'approval-title', approval.title);
 
     const detailElement = addElement(cardElement, 'pre', 'approval-detail');
+    // File diffs number their lines ("+ 12"); a memory change is just "- old text" and "+ new text".
+    const addedPattern = approval.category === 'memory' ? /^\+ / : /^\+\s*\d/;
+    const removedPattern = approval.category === 'memory' ? /^- / : /^-\s*\d/;
     for (const detailLine of approval.detail.split('\n')) {
-        const lineClass = /^\+\s*\d/.test(detailLine) ? 'added' : /^-\s*\d/.test(detailLine) ? 'removed' : null;
+        const lineClass = addedPattern.test(detailLine) ? 'added' : removedPattern.test(detailLine) ? 'removed' : null;
         addElement(detailElement, 'span', lineClass, detailLine + '\n');
     }
 

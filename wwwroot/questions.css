@@ -143,6 +143,47 @@
     color: var(--accent-link);
 }
 
+/* ---------- memory change chips ---------- */
+
+.memory-change-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+    .memory-change-chip .dot {
+        color: var(--warning);
+    }
+
+    .memory-change-chip.undone {
+        color: var(--text-faint);
+        text-decoration: line-through;
+    }
+
+        .memory-change-chip.undone .dot {
+            color: var(--text-faint);
+        }
+
+.memory-undo {
+    margin-left: 8px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    background: none;
+    color: var(--text-muted);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+}
+
+    .memory-undo:hover:not(:disabled) {
+        color: var(--accent);
+        border-color: var(--accent);
+    }
+
+    .memory-undo:disabled {
+        cursor: default;
+    }
+
 /* ---------- approval cards ---------- */
 
 .approval-card {

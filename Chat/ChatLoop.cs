@@ -173,6 +173,7 @@ public sealed partial class ChatLoop
         var messageCountBeforeTurn = conversation.Messages.Count;
         ToolContext.CurrentConversationId = conversation.Id;
         ToolContext.EmitEvent = onEvent;
+        ToolContext.ReadMemoryIds = [];
         try
         {
             var stopwatch = Stopwatch.StartNew();
@@ -1185,15 +1186,23 @@ public sealed partial class ChatLoop
     }
 
     /// <summary>
-    /// Reminders for two requests she tended to answer in words only: naming Little Handy (she did the job herself)
-    /// and "remember that…" (she said she would without calling save_memory).
+    /// Reminders for requests she tended to answer in words only: naming Little Handy (she did the job herself),
+    /// "remember that…" (she said she would without calling save_memory), and corrections to what she remembers.
     /// </summary>
     private static string BuildRequestHints(string messageText)
     {
         var delegationHint = LittleHandyMentionPattern().IsMatch(messageText) ? "[Shapto is asking for Little Handy: hand this job to him with the little_handy tool, with everything he needs in the task.]\n\n" : "";
         var rememberHint = RememberRequestPattern().IsMatch(messageText) ? "[Shapto is asking you to remember something: save it with the save_memory tool before you reply. Saying you'll remember doesn't store it.]\n\n" : "";
-        return delegationHint + rememberHint;
+        var correctionHint = MemoryCorrectionPattern().IsMatch(messageText) ? "[Shapto may be correcting something you remember or asking you to forget it. If so, find it with search_memory, then fix it with update_memory or remove it with forget_memory before you reply. Saying you'll keep it in mind doesn't change the memory.]\n\n" : "";
+        return delegationHint + rememberHint + correctionHint;
     }
+
+    /// <summary>
+    /// "Forget that…", "that's outdated", "your memory about X is wrong", "update your memory", "not anymore".
+    /// Only a hint: the tools themselves still need a search this turn and Shapto's approval.
+    /// </summary>
+    [GeneratedRegex(@"^\W*(?:please\s+|pls\s+|also\s+|and\s+)?forget\b|\b(?:that|this|it)(?:'s|\s+is|\s+was)\s+(?:outdated|out of date|no longer true|old info)\b|\bmemory\b[^.!?]{0,60}\b(?:wrong|outdated|out of date|incorrect|not true)\b|\b(?:update|fix|correct|change|delete|remove)\s+(?:that|this|your|the)\s+memor(?:y|ies)\b|\bany\s?more\b(?![^.!?]*\?)|\bno\s+longer\b(?!\s+than)", RegexOptions.IgnoreCase)]
+    private static partial Regex MemoryCorrectionPattern();
 
     /// <summary>
     /// "Remember that…", "don't forget…", "note this down", but not "do you remember…".

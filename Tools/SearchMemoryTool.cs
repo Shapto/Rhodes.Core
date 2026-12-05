@@ -84,6 +84,7 @@ namespace Rhodes.Core.Tools
             }
 
             memoryStore.TouchAccess(foundMemories.Select(memory => memory.Id));
+            ToolContext.ReadMemoryIds?.UnionWith(foundMemories.Select(memory => memory.Id));
 
             var builder = new StringBuilder();
             builder.AppendLine($"Found {foundMemories.Count} memories for \"{query}\":");

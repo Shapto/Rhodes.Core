@@ -62,6 +62,49 @@ namespace Rhodes.Core.Memory
     public sealed record MemoryBreakdownRow(string Category, string Source, bool NeedsReview, long Count);
 
     /// <summary>
+    /// The kinds of change Closure can make to a memory that already exists.
+    /// </summary>
+    public static class MemoryChangeKinds
+    {
+        /// <summary>
+        /// A new memory replaced the old one; the old one was archived as history.
+        /// </summary>
+        public const string Update = "update";
+
+        /// <summary>
+        /// A new memory replaced the old one, and the old one was moved to the trash because it was never true.
+        /// </summary>
+        public const string Correct = "correct";
+
+        /// <summary>
+        /// The memory was moved to the trash.
+        /// </summary>
+        public const string Forget = "forget";
+    }
+
+    /// <summary>
+    /// One logged change to an existing memory, with everything needed to undo it.
+    /// NewMemoryId and NewContent are null for a forget; UndoneAt is null until it's undone.
+    /// </summary>
+    public sealed record MemoryChange(
+        long Id,
+        string Kind,
+        string MemoryId,
+        string? NewMemoryId,
+        string OldContent,
+        string OldType,
+        string? NewContent,
+        string Reason,
+        string ChangedBy,
+        DateTimeOffset ChangedAt,
+        DateTimeOffset? UndoneAt);
+
+    /// <summary>
+    /// Thrown when a change can't be made or undone; the message says why, in words for Closure or Shapto.
+    /// </summary>
+    public sealed class MemoryChangeException(string message) : Exception(message);
+
+    /// <summary>
     /// Reads and writes memory.db in place. The khtsly memories table keeps its exact shape;
     /// everything Closure adds lives in closure_* side tables, and no triggers touch memories,
     /// so the old plugin can still open the file if we ever roll back.
@@ -156,6 +199,21 @@ namespace Rhodes.Core.Memory
         /// </summary>
         public string Save(string content, string type, IEnumerable<string> tags, double confidence, string source, string? supersedesId = null)
         {
+            lock (databaseLock)
+            {
+                using var transaction = connection.BeginTransaction();
+                var memoryId = InsertMemory(transaction, content, type, tags, confidence, source, supersedesId);
+                transaction.Commit();
+                return memoryId;
+            }
+        }
+
+        /// <summary>
+        /// Inserts one memory with its side-table rows inside the caller's transaction and returns its id.
+        /// The caller holds databaseLock.
+        /// </summary>
+        private string InsertMemory(SqliteTransaction transaction, string content, string type, IEnumerable<string> tags, double confidence, string source, string? supersedesId)
+        {
             if (!MemoryTypes.All.Contains(type))
             {
                 throw new ArgumentException($"Unknown memory type '{type}'.", nameof(type));
@@ -180,34 +238,270 @@ namespace Rhodes.Core.Memory
             var memoryId = GenerateMemoryId();
             var nowMilliseconds = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-            lock (databaseLock)
-            {
-                using var transaction = connection.BeginTransaction();
-                Execute(transaction, """
-                INSERT INTO memories (id, content, category, tags, confidence, source, scope, project,
-                                      created_at, updated_at, last_accessed_at, access_count, supersedes)
-                VALUES ($id, $content, $category, $tags, $confidence, $source, 'global', NULL,
-                        $now, $now, $now, 0, $supersedes);
-                """,
-                    ("$id", memoryId),
-                    ("$content", storedContent),
-                    ("$category", legacyCategory),
-                    ("$tags", tagsJson),
-                    ("$confidence", Math.Clamp(confidence, 0.0, 1.0)),
-                    ("$source", source),
-                    ("$now", nowMilliseconds),
-                    ("$supersedes", supersedesId));
-                Execute(transaction, "INSERT INTO closure_memory_meta (memory_id, type, needs_review) VALUES ($id, $type, 0);",
-                    ("$id", memoryId),
-                    ("$type", type));
-                Execute(transaction, "INSERT INTO closure_memory_search (memory_id, content, tags) VALUES ($id, $content, $tags);",
-                    ("$id", memoryId),
-                    ("$content", storedContent),
-                    ("$tags", tagsJson));
-                transaction.Commit();
-            }
+            Execute(transaction, """
+            INSERT INTO memories (id, content, category, tags, confidence, source, scope, project,
+                                  created_at, updated_at, last_accessed_at, access_count, supersedes)
+            VALUES ($id, $content, $category, $tags, $confidence, $source, 'global', NULL,
+                    $now, $now, $now, 0, $supersedes);
+            """,
+                ("$id", memoryId),
+                ("$content", storedContent),
+                ("$category", legacyCategory),
+                ("$tags", tagsJson),
+                ("$confidence", Math.Clamp(confidence, 0.0, 1.0)),
+                ("$source", source),
+                ("$now", nowMilliseconds),
+                ("$supersedes", supersedesId));
+            Execute(transaction, "INSERT INTO closure_memory_meta (memory_id, type, needs_review) VALUES ($id, $type, 0);",
+                ("$id", memoryId),
+                ("$type", type));
+            Execute(transaction, "INSERT INTO closure_memory_search (memory_id, content, tags) VALUES ($id, $content, $tags);",
+                ("$id", memoryId),
+                ("$content", storedContent),
+                ("$tags", tagsJson));
 
             return memoryId;
+        }
+
+        /// <summary>
+        /// Replaces one memory with new text in a single transaction and logs the change so it can be undone.
+        /// With oldWasWrong the old memory goes to the trash (it was never true, so it shouldn't linger as history);
+        /// otherwise it's archived like any superseded memory. Tags carry over; type carries over unless newType is given.
+        /// </summary>
+        public MemoryChange UpdateWithHistory(string memoryId, string newContent, string? newType, string reason, bool oldWasWrong, string changedBy)
+        {
+            lock (databaseLock)
+            {
+                var oldMemory = GetLiveMemory(memoryId);
+                var type = newType ?? oldMemory.Type;
+                var oldNeedsReview = GetNeedsReview(memoryId);
+
+                using var transaction = connection.BeginTransaction();
+                var newMemoryId = InsertMemory(transaction, newContent, type, oldMemory.Tags, 1.0, "closure-edit", memoryId);
+                if (oldWasWrong)
+                {
+                    MoveToTrash(transaction, memoryId);
+                }
+                else
+                {
+                    Execute(transaction, "UPDATE closure_memory_meta SET type = 'archive', needs_review = 0 WHERE memory_id = $id;", ("$id", memoryId));
+                }
+
+                var storedNewContent = ReadContent(transaction, newMemoryId);
+                var changeId = InsertChange(transaction, oldWasWrong ? MemoryChangeKinds.Correct : MemoryChangeKinds.Update, oldMemory, oldNeedsReview, newMemoryId, storedNewContent, reason, changedBy);
+                transaction.Commit();
+                return GetChange(changeId)!;
+            }
+        }
+
+        /// <summary>
+        /// Moves a memory to the trash and logs it, so "forget that" takes it out of everything she sees
+        /// while one UNDO still brings it back exactly as it was.
+        /// </summary>
+        public MemoryChange ForgetWithHistory(string memoryId, string reason, string changedBy)
+        {
+            lock (databaseLock)
+            {
+                var oldMemory = GetLiveMemory(memoryId);
+                var oldNeedsReview = GetNeedsReview(memoryId);
+
+                using var transaction = connection.BeginTransaction();
+                MoveToTrash(transaction, memoryId);
+                var changeId = InsertChange(transaction, MemoryChangeKinds.Forget, oldMemory, oldNeedsReview, null, null, reason, changedBy);
+                transaction.Commit();
+                return GetChange(changeId)!;
+            }
+        }
+
+        /// <summary>
+        /// Puts things back the way they were before a change. An update can only be undone while its new memory
+        /// is still current: if that one was changed again, the later change has to be undone first.
+        /// </summary>
+        public MemoryChange UndoChange(long changeId)
+        {
+            lock (databaseLock)
+            {
+                var change = GetChange(changeId) ?? throw new MemoryChangeException($"There's no memory change {changeId}.");
+                if (change.UndoneAt is not null)
+                {
+                    throw new MemoryChangeException("That change was already undone.");
+                }
+
+                if (change.NewMemoryId is not null)
+                {
+                    var newMemoryIsCurrent = GetByIds([change.NewMemoryId]).Any(memory => memory.Type != MemoryTypes.Archive);
+                    if (!newMemoryIsCurrent)
+                    {
+                        throw new MemoryChangeException("The memory this change wrote was changed again since. Undo the later change first.");
+                    }
+                }
+
+                if (change.Kind == MemoryChangeKinds.Update && GetByIds([change.MemoryId]).Count == 0)
+                {
+                    throw new MemoryChangeException("The old memory was deleted since (on the dashboard or by a review), so there's nothing to go back to.");
+                }
+
+                var oldNeedsReview = ReadOldNeedsReview(changeId);
+                using var transaction = connection.BeginTransaction();
+                if (change.NewMemoryId is not null)
+                {
+                    DeleteEverywhere(transaction, change.NewMemoryId);
+                }
+
+                if (change.Kind == MemoryChangeKinds.Update)
+                {
+                    Execute(transaction, "UPDATE closure_memory_meta SET type = $type, needs_review = $needsReview WHERE memory_id = $id;",
+                        ("$type", change.OldType),
+                        ("$needsReview", oldNeedsReview ? 1 : 0),
+                        ("$id", change.MemoryId));
+                }
+                else
+                {
+                    RestoreFromTrash(transaction, change.MemoryId, change.OldType, oldNeedsReview);
+                }
+
+                Execute(transaction, "UPDATE closure_memory_changes SET undone_at = $now WHERE id = $id;",
+                    ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    ("$id", changeId));
+                transaction.Commit();
+                return GetChange(changeId)!;
+            }
+        }
+
+        /// <summary>
+        /// The newest logged changes first, for the dashboard.
+        /// </summary>
+        public IReadOnlyList<MemoryChange> ListChanges(int limit)
+        {
+            lock (databaseLock)
+            {
+                using var command = CreateCommand(null, "SELECT " + ChangeColumns + " FROM closure_memory_changes ORDER BY id DESC LIMIT $limit;", ("$limit", limit));
+                return ReadAllChanges(command);
+            }
+        }
+
+        public MemoryChange? GetChange(long changeId)
+        {
+            lock (databaseLock)
+            {
+                using var command = CreateCommand(null, "SELECT " + ChangeColumns + " FROM closure_memory_changes WHERE id = $id;", ("$id", changeId));
+                return ReadAllChanges(command).FirstOrDefault();
+            }
+        }
+
+        private const string ChangeColumns = "id, kind, memory_id, new_memory_id, old_content, old_type, new_content, reason, changed_by, changed_at, undone_at";
+
+        private static List<MemoryChange> ReadAllChanges(SqliteCommand command)
+        {
+            using var reader = command.ExecuteReader();
+            var changes = new List<MemoryChange>();
+            while (reader.Read())
+            {
+                changes.Add(new MemoryChange(
+                    Id: reader.GetInt64(0),
+                    Kind: reader.GetString(1),
+                    MemoryId: reader.GetString(2),
+                    NewMemoryId: reader.IsDBNull(3) ? null : reader.GetString(3),
+                    OldContent: reader.GetString(4),
+                    OldType: reader.GetString(5),
+                    NewContent: reader.IsDBNull(6) ? null : reader.GetString(6),
+                    Reason: reader.GetString(7),
+                    ChangedBy: reader.GetString(8),
+                    ChangedAt: DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(9)),
+                    UndoneAt: reader.IsDBNull(10) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(10))));
+            }
+
+            return changes;
+        }
+
+        /// <summary>
+        /// The memory as it is now, or an explanation of why it can't be changed: unknown id, or already archived
+        /// (then the memory that replaced it is named, so she changes that one instead).
+        /// </summary>
+        private MemoryRecord GetLiveMemory(string memoryId)
+        {
+            var memory = GetByIds([memoryId]).FirstOrDefault() ?? throw new MemoryChangeException($"There's no memory with id {memoryId}. It may have been forgotten already; search_memory again for the current one.");
+            if (memory.Type == MemoryTypes.Archive)
+            {
+                using var command = CreateCommand(null, "SELECT id FROM memories WHERE supersedes = $id ORDER BY created_at DESC LIMIT 1;", ("$id", memoryId));
+                var replacementId = command.ExecuteScalar() as string;
+                var pointer = replacementId is null ? "" : $" It was replaced by {replacementId}.";
+                throw new MemoryChangeException($"Memory {memoryId} is archived history, not a current memory.{pointer} Change the current one instead.");
+            }
+
+            return memory;
+        }
+
+        private bool GetNeedsReview(string memoryId)
+        {
+            using var command = CreateCommand(null, "SELECT needs_review FROM closure_memory_meta WHERE memory_id = $id;", ("$id", memoryId));
+            return Convert.ToInt64(command.ExecuteScalar() ?? 0L) != 0;
+        }
+
+        private bool ReadOldNeedsReview(long changeId)
+        {
+            using var command = CreateCommand(null, "SELECT old_needs_review FROM closure_memory_changes WHERE id = $id;", ("$id", changeId));
+            return Convert.ToInt64(command.ExecuteScalar() ?? 0L) != 0;
+        }
+
+        private string ReadContent(SqliteTransaction transaction, string memoryId)
+        {
+            using var command = CreateCommand(transaction, "SELECT content FROM memories WHERE id = $id;", ("$id", memoryId));
+            return (string)command.ExecuteScalar()!;
+        }
+
+        private long InsertChange(SqliteTransaction transaction, string kind, MemoryRecord oldMemory, bool oldNeedsReview, string? newMemoryId, string? newContent, string reason, string changedBy)
+        {
+            using var command = CreateCommand(transaction, """
+            INSERT INTO closure_memory_changes (kind, memory_id, new_memory_id, old_content, old_type, old_needs_review, new_content, reason, changed_by, changed_at)
+            VALUES ($kind, $memoryId, $newMemoryId, $oldContent, $oldType, $oldNeedsReview, $newContent, $reason, $changedBy, $now);
+            SELECT last_insert_rowid();
+            """,
+                ("$kind", kind),
+                ("$memoryId", oldMemory.Id),
+                ("$newMemoryId", newMemoryId),
+                ("$oldContent", oldMemory.Content),
+                ("$oldType", oldMemory.Type),
+                ("$oldNeedsReview", oldNeedsReview ? 1 : 0),
+                ("$newContent", newContent),
+                ("$reason", reason),
+                ("$changedBy", changedBy),
+                ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            return Convert.ToInt64(command.ExecuteScalar());
+        }
+
+        /// <summary>
+        /// Copies the khtsly row into closure_memory_trash unchanged (same columns, whatever they are), then removes it
+        /// everywhere. The trash table is a copy of the memories table's shape, so the row goes back with every column intact.
+        /// </summary>
+        private void MoveToTrash(SqliteTransaction transaction, string memoryId)
+        {
+            Execute(transaction, "DELETE FROM closure_memory_trash WHERE id = $id;", ("$id", memoryId));
+            Execute(transaction, "INSERT INTO closure_memory_trash SELECT * FROM memories WHERE id = $id;", ("$id", memoryId));
+            DeleteEverywhere(transaction, memoryId);
+        }
+
+        private void RestoreFromTrash(SqliteTransaction transaction, string memoryId, string type, bool needsReview)
+        {
+            var restoredRows = Execute(transaction, "INSERT INTO memories SELECT * FROM closure_memory_trash WHERE id = $id;", ("$id", memoryId));
+            if (restoredRows == 0)
+            {
+                throw new MemoryChangeException($"Memory {memoryId} isn't in the trash any more, so it can't be brought back.");
+            }
+
+            Execute(transaction, "DELETE FROM closure_memory_trash WHERE id = $id;", ("$id", memoryId));
+            Execute(transaction, "INSERT OR REPLACE INTO closure_memory_meta (memory_id, type, needs_review) VALUES ($id, $type, $needsReview);",
+                ("$id", memoryId),
+                ("$type", type),
+                ("$needsReview", needsReview ? 1 : 0));
+            Execute(transaction, "INSERT INTO closure_memory_search (memory_id, content, tags) SELECT id, content, tags FROM memories WHERE id = $id;", ("$id", memoryId));
+        }
+
+        private void DeleteEverywhere(SqliteTransaction transaction, string memoryId)
+        {
+            Execute(transaction, "DELETE FROM memories WHERE id = $id;", ("$id", memoryId));
+            Execute(transaction, "DELETE FROM closure_memory_meta WHERE memory_id = $id;", ("$id", memoryId));
+            Execute(transaction, "DELETE FROM closure_memory_search WHERE memory_id = $id;", ("$id", memoryId));
         }
 
         /// <summary>
@@ -458,6 +752,25 @@ namespace Rhodes.Core.Memory
                 imported_category  TEXT
             );
             """);
+            // Every change Closure makes to an existing memory, with what's needed to undo it.
+            Execute(null, """
+            CREATE TABLE IF NOT EXISTS closure_memory_changes (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind              TEXT NOT NULL,
+                memory_id         TEXT NOT NULL,
+                new_memory_id     TEXT,
+                old_content       TEXT NOT NULL,
+                old_type          TEXT NOT NULL,
+                old_needs_review  INTEGER NOT NULL DEFAULT 0,
+                new_content       TEXT,
+                reason            TEXT NOT NULL,
+                changed_by        TEXT NOT NULL,
+                changed_at        INTEGER NOT NULL,
+                undone_at         INTEGER
+            );
+            """);
+            // Same columns as memories (copied from it, whatever they are), so a forgotten row goes back unchanged.
+            Execute(null, "CREATE TABLE IF NOT EXISTS closure_memory_trash AS SELECT * FROM memories WHERE 0;");
             Execute(null, "DROP TABLE IF EXISTS closure_memory_search;");
             Execute(null, """
             CREATE VIRTUAL TABLE closure_memory_search USING fts5(

@@ -480,6 +480,13 @@ function addTurnMemory(memoryText, wasSaved) {
     memoryItem.title = memoryText;
 }
 
+function addTurnMemoryChange(memoryChange) {
+    document.getElementById('readoutTurnEmpty').hidden = true;
+    const labelText = memoryChange.isForget ? 'FORGOT · ' : 'CHANGED · ';
+    const memoryItem = addElement(document.getElementById('readoutMemories'), 'li', 'saved', labelText + memoryChange.memoryText);
+    memoryItem.title = memoryChange.memoryText;
+}
+
 function addTurnTool(toolName) {
     document.getElementById('readoutTurnEmpty').hidden = true;
     addElement(document.getElementById('readoutTools'), 'span', 'tool-chip', toolName);
@@ -687,6 +694,8 @@ function buildConversationView(conversationView) {
             const toolName = displayMessage.toolName || 'tool';
             addToolStep(closureMessage, toolName, '', displayMessage.text.length > 300 ? displayMessage.text.slice(0, 300) + '…' : displayMessage.text);
             if (!toolName.startsWith('handy · ')) addToolMarker(closureMessage, toolName, null);
+            const memoryChange = parseMemoryChange(toolName, displayMessage.text);
+            if (memoryChange) addMemoryChangeChip(closureMessage, memoryChange);
         } else if (displayMessage.role === 'assistant') {
             if (displayMessage.reasoning) {
                 closureMessage.thinkingText.textContent += (closureMessage.thinkingText.textContent ? '\n\n' : '') + displayMessage.reasoning;
@@ -1059,6 +1068,11 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 }
                 addToolStep(closureMessage, chatEvent.toolName, chatEvent.text, chatEvent.result);
                 addTurnTool(chatEvent.toolName);
+                const memoryChange = parseMemoryChange(chatEvent.toolName, chatEvent.result);
+                if (memoryChange) {
+                    addMemoryChangeChip(closureMessage, memoryChange);
+                    addTurnMemoryChange(memoryChange);
+                }
                 if (chatEvent.toolName === 'save_memory' && !String(chatEvent.result).startsWith('Error')) {
                     let savedContent = chatEvent.text;
                     try { savedContent = JSON.parse(chatEvent.text).content || savedContent; } catch { }

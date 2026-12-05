@@ -38,6 +38,8 @@ var decayHalfLifeDays = builder.Configuration.GetValue("Memory:DecayHalfLifeDays
 builder.Services.AddSingleton(new MemoryRanker(memoryStore, decayHalfLifeDays));
 builder.Services.AddSingleton<ICoreTool, SearchMemoryTool>();
 builder.Services.AddSingleton<ICoreTool, SaveMemoryTool>();
+builder.Services.AddSingleton<ICoreTool, UpdateMemoryTool>();
+builder.Services.AddSingleton<ICoreTool, ForgetMemoryTool>();
 builder.Services.AddSingleton<ICoreTool, WebSearchTool>();
 builder.Services.AddSingleton<ICoreTool, WebFetchTool>();
 builder.Services.AddSingleton<ICoreTool, SearchDocumentTool>();
@@ -393,6 +395,20 @@ app.MapGet("/memory/find", (string text, MemoryStore store) => store.FindContain
 
 var webJsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 app.MapPost("/memory/{memoryId}/delete", (string memoryId, MemoryStore store) => store.Delete(memoryId) ? Results.Ok() : Results.NotFound());
+
+// Closure's changes to existing memories (update_memory, forget_memory), newest first, and the UNDO button on their chips.
+app.MapGet("/memory/changes", (int? limit, MemoryStore store) => store.ListChanges(Math.Clamp(limit ?? 50, 1, 500)));
+app.MapPost("/memory/changes/{changeId:long}/undo", (long changeId, MemoryStore store) =>
+{
+    try
+    {
+        return Results.Ok(store.UndoChange(changeId));
+    }
+    catch (MemoryChangeException exception)
+    {
+        return Results.Conflict(exception.Message);
+    }
+});
 
 app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, CancellationToken cancellationToken) =>
 {

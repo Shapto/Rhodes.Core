@@ -158,7 +158,8 @@ namespace Rhodes.Core.Memory
         {
             for (var index = userIndex + 1; index < conversation.Messages.Count && GetString(conversation.Messages[index]["role"]) != "user"; index++)
             {
-                if (GetString(conversation.Messages[index]["rhodes_tool_name"]) == "save_memory")
+                // A turn where she saved, changed or forgot a memory was handled in the turn; extracting it again could undo a forget.
+                if (GetString(conversation.Messages[index]["rhodes_tool_name"]) is "save_memory" or "update_memory" or "forget_memory")
                 {
                     return true;
                 }
