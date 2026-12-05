@@ -33,6 +33,7 @@ public sealed partial class ConversationStore : IDisposable
         connection = new SqliteConnection(connectionString);
         connection.Open();
         Execute(null, "PRAGMA journal_mode = WAL;");
+        Execute(null, "PRAGMA busy_timeout = 5000;");
         Execute(null, """
         CREATE TABLE IF NOT EXISTS conversations (
             id                    TEXT PRIMARY KEY,

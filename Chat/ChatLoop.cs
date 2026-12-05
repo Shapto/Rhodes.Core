@@ -875,7 +875,7 @@ public sealed partial class ChatLoop
     /// A tool call written out as text instead of called: Qwen's own call markup, or a bare JSON call.
     /// </summary>
     [GeneratedRegex(@"<tool_call>|</tool_call>|<function=|\{\s*""name""\s*:\s*""[a-z_]+""\s*,\s*""arguments""")]
-    private static partial Regex LeakedToolCallPattern();
+    internal static partial Regex LeakedToolCallPattern();
 
     [GeneratedRegex(@"\b(?:let me|let's|i'll|i will|i'm going to|going to|time to)\s+(?:\w+\s+){0,3}?(?:check|look|search|fetch|pull|read|open|find|grab|dig|verify|fix|research|browse|try|go through|investigate)\b", RegexOptions.IgnoreCase)]
     private static partial Regex UnfinishedActionPattern();
@@ -1098,7 +1098,13 @@ public sealed partial class ChatLoop
     /// A memory needs at least two words in common with the message, so one incidental word ("class", "running")
     /// doesn't drag in unrelated facts. Only a one-word message can match on a single word.
     /// </summary>
-    public IReadOnlyList<string> FindMemoriesToInject(string userText)
+    public IReadOnlyList<string> FindMemoriesToInject(string userText) => FindMemoriesToInject(memoryRanker, userText);
+
+    /// <summary>
+    /// The memories worth adding to a message: close enough by meaning, and sharing real words with it. Shared with
+    /// Closure B (WorkerRunner), so both pick memories the same way.
+    /// </summary>
+    internal static IReadOnlyList<string> FindMemoriesToInject(MemoryRanker memoryRanker, string userText)
     {
         var messageWords = MemoryStore.GetSearchWords(userText);
         var requiredSharedWords = messageWords.Count <= 1 ? 1 : 2;
@@ -1254,7 +1260,7 @@ public sealed partial class ChatLoop
     /// <summary>
     /// The "[Memories that may be relevant]" block, or an empty string when nothing was injected.
     /// </summary>
-    private static string BuildMemoryBlock(IReadOnlyList<string> injectedMemories)
+    internal static string BuildMemoryBlock(IReadOnlyList<string> injectedMemories)
     {
         if (injectedMemories.Count == 0)
         {
@@ -1418,7 +1424,7 @@ public sealed partial class ChatLoop
     /// Once the call has run, the file holds that text, so long string arguments are cut to a short note.
     /// Every call in the history has already run by the time a request is built.
     /// </summary>
-    private static void ShortenBigArguments(JsonArray toolCalls)
+    internal static void ShortenBigArguments(JsonArray toolCalls)
     {
         foreach (var toolCall in toolCalls)
         {

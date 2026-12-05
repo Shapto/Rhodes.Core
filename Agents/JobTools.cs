@@ -31,7 +31,8 @@ public sealed class DispatchJobTool : ICoreTool
     public string Description =>
         "Give Closure B a background job and carry on without waiting: research, a code review, reading a big repo, log or many chats. " +
         "He works with read-only tools, can't see this chat, and reports back; you get his report in a later turn, check it, and act on it. " +
-        "Say in your reply that he's on it. For something you need for this answer, use little_handy instead.";
+        "Say in your reply that he's on it. For something you need for this answer, use little_handy instead. " +
+        "Keep each job to one focused area (a few files, one log, one question): his context is small. For a whole repo, dispatch several jobs.";
 
     public JsonObject ParametersSchema => new()
     {

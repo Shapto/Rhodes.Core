@@ -29,6 +29,10 @@ public sealed partial class JobService : BackgroundService
     private const int MaximumShownCheckCharacters = 4000;
     private const int MaximumShownNotesCharacters = 4000;
 
+    // His context on haven is small; without this he read whole files and ran out after about five reads.
+    private const string ContextAdvice = "Your context is small. Read big files in ranges (read_file with start_line and line_count, search first to find where to look), " +
+        "and put each finding in your notes right after you read it: older tool results get cut down to make room as you go.";
+
     private static readonly string[] ReadToolNames =
     [
         "search_memory", "search_chats", "read_chat", "search_document", "read_document", "web_search", "web_fetch",
@@ -255,6 +259,7 @@ public sealed partial class JobService : BackgroundService
         var jobText = new StringBuilder();
         jobText.AppendLine($"Background job #{job.Id} from Closure. She isn't waiting on you: she reads your report in her next turn and checks it before acting on it.");
         jobText.AppendLine("You have read-only tools: nothing you do changes anything. Write each real finding to your notes with write_notes as you go.");
+        jobText.AppendLine(ContextAdvice);
         jobText.AppendLine();
         jobText.AppendLine(job.Brief);
         if (notes.Length > 0)
@@ -265,7 +270,7 @@ public sealed partial class JobService : BackgroundService
         }
 
         var tools = BuildTools(job, endpoint, ReadToolNames);
-        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Full, JobMaximumSteps, null, "closure b", FallBackToLaptop: false);
+        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Full, JobMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id));
     }
 
     /// <summary>
@@ -361,6 +366,7 @@ public sealed partial class JobService : BackgroundService
         jobText.AppendLine($"After this round Rhodes runs: {checkCommand}  (in {goalKey}). The goal is done only when that exits with code 0, not when you say so.");
         jobText.AppendLine("Make real progress toward that this round: read the failure, find the cause in the code, fix it, build it yourself if that helps. " +
             "Write what you changed and why with write_notes. End the round with a short report: what you changed, what you expect the check to do, what's left.");
+        jobText.AppendLine(ContextAdvice);
         jobText.AppendLine();
         jobText.AppendLine(job.Brief);
         if (lastCheckOutput.Length > 0)
@@ -378,7 +384,7 @@ public sealed partial class JobService : BackgroundService
         }
 
         var tools = BuildTools(job, endpoint, ReadToolNames.Concat(GoalWriteToolNames));
-        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Code, GoalRoundMaximumSteps, null, "closure b", FallBackToLaptop: false);
+        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Code, GoalRoundMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id));
     }
 
     private void FinishGoal(Job job, string status, string outcome, string lastReport, string lastCheckOutput)

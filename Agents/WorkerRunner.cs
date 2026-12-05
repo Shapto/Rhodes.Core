@@ -14,6 +14,7 @@ namespace Rhodes.Core.Agents;
 /// whose approval cards then go to the pending list. StatusPrefix starts his status lines ("little handy", "closure b").
 /// OnToolStep is called after every tool call, for progress counters and stuck detection.
 /// FallBackToLaptop: when haven fails mid-run, carry on on the laptop (Little Handy) instead of throwing (background jobs requeue).
+/// NotesPath: the job's notes file, handed back as the report if he never writes a usable one.
 /// </summary>
 public sealed record WorkerRequest(
     string JobText,
@@ -23,7 +24,8 @@ public sealed record WorkerRequest(
     Func<ChatEvent, Task>? EmitEvent,
     string StatusPrefix,
     bool FallBackToLaptop,
-    Func<ToolStep, Task>? OnToolStep = null);
+    Func<ToolStep, Task>? OnToolStep = null,
+    string? NotesPath = null);
 
 /// <summary>
 /// His report, how many tool calls it took, how long, and which engine ended up running it.
@@ -40,20 +42,28 @@ public sealed class HelperEngineFailedException(string message, Exception innerE
 /// model call, tool calls, model call… in his own message list and context, thrown away at the end. Only the report goes back.
 /// His character comes from closure-b.md (see ClosureBPersona), read fresh every run.
 /// </summary>
-public sealed class WorkerRunner
+public sealed partial class WorkerRunner
 {
     private const double ContextLimit = 0.75;
+
+    // Past this share of the context, old tool results are cut down to make room, before tools are taken away at ContextLimit.
+    // haven's 32K context holds about five 250-line reads; without this, a job ended after five reads whatever its size.
+    private const double TrimThreshold = 0.55;
+    private const int KeptNewestToolResults = 2;
+    private const int TrimmedResultCharacters = 400;
     private const int MaximumShownResultCharacters = 400;
     private const int MaximumReportCharacters = 10000;
 
     private readonly LmStudioClient lmStudioClient;
     private readonly ApprovalService approvalService;
     private readonly HelperEngine helperEngine;
+    private readonly Memory.MemoryRanker memoryRanker;
     private readonly ILogger<WorkerRunner> logger;
     private readonly int laptopContextTokens;
 
-    public WorkerRunner(LmStudioClient lmStudioClient, ApprovalService approvalService, HelperEngine helperEngine, IConfiguration configuration, ILogger<WorkerRunner> logger)
+    public WorkerRunner(LmStudioClient lmStudioClient, ApprovalService approvalService, HelperEngine helperEngine, Memory.MemoryRanker memoryRanker, IConfiguration configuration, ILogger<WorkerRunner> logger)
     {
+        this.memoryRanker = memoryRanker;
         this.lmStudioClient = lmStudioClient;
         this.approvalService = approvalService;
         this.helperEngine = helperEngine;
@@ -69,10 +79,13 @@ public sealed class WorkerRunner
         var stopwatch = Stopwatch.StartNew();
         var (workerName, persona) = await ClosureBPersona.LoadAsync(cancellationToken);
         var toolDefinitions = BuildToolDefinitions(request.Tools);
+        // The same memories Closure A would get for this text, picked the same way (ChatLoop's rules), read-only:
+        // he never writes memories.
+        var memoryBlock = ChatLoop.BuildMemoryBlock(ChatLoop.FindMemoriesToInject(memoryRanker, request.JobText));
         var requestMessages = new JsonArray
         {
             new JsonObject { ["role"] = "system", ["content"] = persona },
-            new JsonObject { ["role"] = "user", ["content"] = request.JobText },
+            new JsonObject { ["role"] = "user", ["content"] = memoryBlock + request.JobText },
         };
         if (endpoint is not null && requestMessages.ToJsonString().Length / 3.5 > endpoint.ContextTokens * 0.5)
         {
@@ -92,21 +105,59 @@ public sealed class WorkerRunner
         int? previousPromptTokens = null;
         await EmitAsync(request.EmitEvent, new ChatEvent("status", $"{request.StatusPrefix}: starting{(endpoint is null ? "" : " on haven")}…"));
 
+        var forceReport = false;
+        var contextRetried = false;
+        var reportRetried = false;
         for (var stepNumber = 0; stepNumber <= request.MaximumSteps; stepNumber++)
         {
+            // Like Closure A's history: a call that already ran doesn't need to carry a whole file in its arguments.
+            foreach (var earlierToolCalls in requestMessages.OfType<JsonObject>().Select(message => message["tool_calls"]).OfType<JsonArray>())
+            {
+                ChatLoop.ShortenBigArguments(earlierToolCalls);
+            }
+
             var requestCharacters = requestMessages.ToJsonString().Length;
-            var estimatedTokens = previousRequestCharacters > 0 && previousPromptTokens is { } knownTokens ? (double)requestCharacters * knownTokens / previousRequestCharacters : requestCharacters / 3.5;
-            var offerTools = stepNumber < request.MaximumSteps && estimatedTokens <= contextTokens * ContextLimit;
+            var estimatedTokens = EstimateTokens(requestCharacters, previousRequestCharacters, previousPromptTokens);
+            if (estimatedTokens > contextTokens * TrimThreshold && TrimOldToolResults(requestMessages, KeptNewestToolResults) > 0)
+            {
+                requestCharacters = requestMessages.ToJsonString().Length;
+                estimatedTokens = EstimateTokens(requestCharacters, previousRequestCharacters, previousPromptTokens);
+                await EmitAsync(request.EmitEvent, new ChatEvent("status", $"{request.StatusPrefix}: making room in his context…"));
+            }
+
+            var offerTools = !forceReport && stepNumber < request.MaximumSteps && estimatedTokens <= contextTokens * ContextLimit;
             var stepMessages = (JsonArray)requestMessages.DeepClone();
             if (!offerTools)
             {
-                stepMessages.Add(new JsonObject { ["role"] = "user", ["content"] = "No more tool calls. Write your report now from what you found, and list what you didn't get to." });
+                stepMessages.Add(new JsonObject { ["role"] = "user", ["content"] = "No more tool calls. Write your report now as plain text from what you found, and list what you didn't get to." });
             }
 
             JsonObject responseMessage;
             try
             {
                 responseMessage = await lmStudioClient.StreamCompletionAsync(stepMessages, offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, request.ThinkingLevel, (_, _) => Task.FromResult(true), cancellationToken, endpoint: endpoint);
+            }
+            catch (InvalidOperationException exception) when (ContextOverflowPattern().IsMatch(exception.Message))
+            {
+                // The engine's context is full: that's not haven being down. Cut everything old down once and try again,
+                // then fall back to writing the report with what's left.
+                logger.LogWarning("{WorkerName}: the request didn't fit the context ({Message})", workerName, exception.Message);
+                if (!contextRetried && TrimOldToolResults(requestMessages, 0) > 0)
+                {
+                    contextRetried = true;
+                }
+                else if (forceReport)
+                {
+                    return new WorkerResult(BuildFallbackReport(request, "his context filled up before he could write a report"), toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "laptop");
+                }
+                else
+                {
+                    forceReport = true;
+                }
+
+                previousPromptTokens = null;
+                stepNumber--;
+                continue;
             }
             catch (Exception exception) when (endpoint is not null && exception is HttpRequestException or InvalidOperationException or IOException && !cancellationToken.IsCancellationRequested)
             {
@@ -121,7 +172,7 @@ public sealed class WorkerRunner
                 contextTokens = laptopContextTokens;
                 logger.LogWarning("{WorkerName}: haven's engine failed mid-job ({Message}); finishing on the laptop", workerName, exception.Message);
                 await EmitAsync(request.EmitEvent, new ChatEvent("status", $"{request.StatusPrefix}: haven stopped answering · carrying on on the laptop…"));
-                responseMessage = await lmStudioClient.StreamCompletionAsync((JsonArray)requestMessages.DeepClone(), offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, request.ThinkingLevel, (_, _) => Task.FromResult(true), cancellationToken);
+                responseMessage = await lmStudioClient.StreamCompletionAsync((JsonArray)stepMessages.DeepClone(), offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, request.ThinkingLevel, (_, _) => Task.FromResult(true), cancellationToken);
             }
 
             previousRequestCharacters = requestCharacters;
@@ -130,9 +181,24 @@ public sealed class WorkerRunner
             var toolCalls = responseMessage["tool_calls"] as JsonArray;
             if (!offerTools || toolCalls is not { Count: > 0 })
             {
+                // With tools off, Qwen sometimes writes a tool call as text instead of a report. One more try, then his notes.
+                if (answer.Trim().Length == 0 || ChatLoop.LeakedToolCallPattern().IsMatch(answer))
+                {
+                    if (!reportRetried)
+                    {
+                        reportRetried = true;
+                        forceReport = true;
+                        requestMessages.Add(new JsonObject { ["role"] = "user", ["content"] = "Tools are off now. Write your report as plain text: what you found, with evidence, and what you didn't get to." });
+                        continue;
+                    }
+
+                    logger.LogWarning("{WorkerName} gave no usable report after {Steps} tool calls", workerName, toolCallCount);
+                    return new WorkerResult(BuildFallbackReport(request, "he didn't write a usable report"), toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "laptop");
+                }
+
                 logger.LogInformation("{WorkerName} finished: {Steps} tool calls in {Seconds:0.0} s on {Engine}", workerName, toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "the laptop");
                 var report = answer.Length > MaximumReportCharacters ? answer[..MaximumReportCharacters] + "\n[report cut short]" : answer;
-                return new WorkerResult(report.Length == 0 ? "(he came back without a report)" : report, toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "laptop");
+                return new WorkerResult(report, toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "laptop");
             }
 
             requestMessages.Add(new JsonObject { ["role"] = "assistant", ["content"] = answer, ["tool_calls"] = toolCalls.DeepClone() });
@@ -155,7 +221,48 @@ public sealed class WorkerRunner
             }
         }
 
-        return new WorkerResult("Error: he didn't finish.", toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "laptop");
+        return new WorkerResult(BuildFallbackReport(request, "he ran out of steps"), toolCallCount, stopwatch.Elapsed.TotalSeconds, endpoint?.Name ?? "laptop");
+    }
+
+    private static double EstimateTokens(int requestCharacters, int previousRequestCharacters, int? previousPromptTokens)
+    {
+        return previousRequestCharacters > 0 && previousPromptTokens is { } knownTokens ? (double)requestCharacters * knownTokens / previousRequestCharacters : requestCharacters / 3.5;
+    }
+
+    /// <summary>
+    /// Cuts every tool result except the newest keepNewest down to its start, so he can keep working in a small context.
+    /// What he found should already be in his notes; the cut text tells him to read again in a smaller range if he needs it.
+    /// Returns how many results it cut.
+    /// </summary>
+    private static int TrimOldToolResults(JsonArray requestMessages, int keepNewest)
+    {
+        var toolMessages = requestMessages
+            .OfType<JsonObject>()
+            .Where(message => GetString(message["role"]) == "tool")
+            .ToList();
+        var trimmedCount = 0;
+        foreach (var toolMessage in toolMessages.Take(Math.Max(0, toolMessages.Count - keepNewest)))
+        {
+            var content = GetString(toolMessage["content"]) ?? "";
+            if (content.Length <= TrimmedResultCharacters + 200)
+            {
+                continue;
+            }
+
+            toolMessage["content"] = content[..TrimmedResultCharacters] + $"\n[… {content.Length - TrimmedResultCharacters:N0} more characters cut to make room in your context. Read it again in a smaller range if you still need it.]";
+            trimmedCount++;
+        }
+
+        return trimmedCount;
+    }
+
+    /// <summary>
+    /// What goes back when he never wrote a usable report: his notes, if the job has any, so the work isn't lost.
+    /// </summary>
+    private static string BuildFallbackReport(WorkerRequest request, string reason)
+    {
+        var notes = request.NotesPath is { } notesPath && File.Exists(notesPath) ? File.ReadAllText(notesPath).Trim() : "";
+        return notes.Length == 0 ? $"Error: {reason}, and he kept no notes." : $"(No report: {reason}. His notes from the job:)\n{notes}";
     }
 
     private async Task<string> RunToolAsync(WorkerRequest request, string workerName, string toolName, string argumentsText, CancellationToken cancellationToken)
@@ -217,4 +324,8 @@ public sealed class WorkerRunner
     {
         return node is JsonValue value && value.TryGetValue<int>(out var number) ? number : null;
     }
+
+    // llama-server: "the request exceeds the available context size", "n_ctx"; other servers say "context length".
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?i)exceed\w*\s+(the\s+)?(available\s+)?context|context\s+(size|length|window)|\bn_ctx\b")]
+    private static partial System.Text.RegularExpressions.Regex ContextOverflowPattern();
 }

@@ -25,7 +25,13 @@ if (rhodesDataFolder is not null)
 }
 
 var configuredDatabasePath = builder.Configuration["Memory:DatabasePath"];
-var databasePath = !string.IsNullOrWhiteSpace(configuredDatabasePath) && File.Exists(configuredDatabasePath) ? configuredDatabasePath : rhodesDataFolder is null ? null : Path.Combine(rhodesDataFolder, "memory.db");
+// A Memory:DatabasePath that's set but doesn't exist is almost always a typo: stop instead of quietly using another memory.db.
+if (!string.IsNullOrWhiteSpace(configuredDatabasePath) && !File.Exists(configuredDatabasePath))
+{
+    throw new InvalidOperationException($"Memory:DatabasePath is set to \"{configuredDatabasePath}\", but there's no file there. Fix the path, or remove the setting to use Data/memory.db.");
+}
+
+var databasePath = !string.IsNullOrWhiteSpace(configuredDatabasePath) ? configuredDatabasePath : rhodesDataFolder is null ? null : Path.Combine(rhodesDataFolder, "memory.db");
 if (databasePath is null || !File.Exists(databasePath))
 {
     throw new InvalidOperationException($"Couldn't find memory.db. Put the core inside the RhodesIsland folder next to Data, or set Memory:DatabasePath (it was \"{configuredDatabasePath}\").");
@@ -438,7 +444,7 @@ app.MapPost("/memory/changes/{changeId:long}/undo", (long changeId, MemoryStore 
     }
 });
 
-app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, CancellationToken cancellationToken) =>
+app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, IHostApplicationLifetime applicationLifetime, CancellationToken cancellationToken) =>
 {
     using var chatActivity = activityTracker.BeginChat();
     var modelStatus = await modelStatusMonitor.GetFreshStatusAsync(cancellationToken);
@@ -457,7 +463,21 @@ app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, Conversa
 
     var turnResult = await chatLoop.RunTurnAsync(conversation, chatRequest.Message, chatRequest.AttachmentIds ?? [], chatRequest.Client ?? "test console", chatRequest.Thinking ?? "auto", null, cancellationToken);
     // The model title comes later, once I'm quiet (ChatTitlingService), so it doesn't wipe the cache mid-chat.
-    _ = Task.Run(async () => await conversationCompactor.CompactIfNeededAsync(conversation, null, CancellationToken.None));
+    _ = Task.Run(async () =>
+    {
+        try
+        {
+            await conversationCompactor.CompactIfNeededAsync(conversation, null, applicationLifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException)
+        {
+            // The core is stopping; compaction runs again after the next reply.
+        }
+        catch (Exception exception)
+        {
+            app.Logger.LogError(exception, "Compacting chat {ConversationId} after a reply failed", conversation.Id);
+        }
+    });
     return Results.Ok(new { conversationId = conversation.Id, turnResult });
 });
 
