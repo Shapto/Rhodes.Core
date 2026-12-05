@@ -5,25 +5,32 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Rhodes.Core.Approvals;
 using Rhodes.Core.Chat;
+using Rhodes.Core.Engines;
 using Rhodes.Core.Tools;
+using Rhodes.Core.Triggers;
 
 namespace Rhodes.Core.Heartbeat;
 
 /// <summary>
-/// Runs one heartbeat tick: Closure wakes with a short look at recent chats and her journal,
-/// may use a few read-only tools, may write one journal entry, and ends with a one-line note for the away log.
-/// Doing nothing is a normal result.
+/// Runs one wake: a trigger Shapto set up fired, and Closure gets what it found plus his instructions for it.
+/// She looks into it with read-only tools (haven's status and logs included), then leaves a card, a journal entry,
+/// or, only if the problem already went away, nothing, saying what she checked. Each wake is logged as a tick,
+/// so the home page's "while you were away" list shows it. Runs on haven's engine (Closure B) when it's up, else on the laptop.
 /// </summary>
 public sealed class HeartbeatRunner
 {
-    private const int MaximumToolSteps = 4;
-    private const int RecentChatCount = 3;
+    private const int MaximumToolSteps = 8;
     private const int RecentJournalCount = 3;
-    private const int MaximumSummaryCharacters = 700;
     private const int MaximumMessageCharacters = 300;
     private const int MaximumAnswerCharacters = 4000;
+    private const int MaximumFoundCharacters = 5000;
 
-    private static readonly string[] OfflineToolNames = ["search_memory", "search_chats", "read_chat", "search_document", "read_document"];
+    private static readonly string[] OfflineToolNames =
+    [
+        "search_memory", "search_chats", "read_chat", "search_document", "read_document",
+        "search_knowledge", "read_knowledge", "list_files", "read_file", "haven_status", "haven_containers",
+    ];
+
     private static readonly string[] WebToolNames = ["web_search", "web_fetch"];
 
     private readonly LmStudioClient lmStudioClient;
@@ -31,7 +38,7 @@ public sealed class HeartbeatRunner
     private readonly ConversationStore conversationStore;
     private readonly ConversationManager conversationManager;
     private readonly ChatLoop chatLoop;
-    private readonly IReadOnlyList<ICoreTool> readOnlyTools;
+    private readonly IReadOnlyList<ICoreTool> wakeTools;
     private readonly string personaPath;
     private readonly ApprovalService approvalService;
     private readonly ILogger<HeartbeatRunner> logger;
@@ -47,9 +54,10 @@ public sealed class HeartbeatRunner
         this.personaPath = personaPath;
         this.logger = logger;
 
-        // Only tools that look things up. save_memory is never offered here, and the web only when Heartbeat:AllowWeb is on.
+        // Tools that look things up. Memory changes and file writes are never offered here; anything else that needs
+        // approval (restarting a container) only runs under an "always allow" rule, since nobody can be asked.
         var allowedNames = allowWeb ? OfflineToolNames.Concat(WebToolNames).ToHashSet() : OfflineToolNames.ToHashSet();
-        readOnlyTools = coreTools
+        wakeTools = coreTools
             .Where(coreTool => allowedNames.Contains(coreTool.Name))
             .ToList();
         AllowWeb = allowWeb;
@@ -57,14 +65,20 @@ public sealed class HeartbeatRunner
 
     public bool AllowWeb { get; }
 
-    public async Task<HeartbeatTick> RunTickAsync(string trigger, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs one wake. endpoint is haven's engine, or null for the laptop's. Throws HttpRequestException (or
+    /// InvalidOperationException from the engine) when haven fails, so the caller can mark it down and queue the wake again.
+    /// </summary>
+    public async Task<HeartbeatTick> RunWakeAsync(TriggerWake wake, EngineEndpoint? endpoint, CancellationToken cancellationToken)
     {
         var startedAt = DateTimeOffset.Now;
         var stopwatch = Stopwatch.StartNew();
-        var tickId = heartbeatStore.StartTick(trigger, startedAt);
+        var engineName = endpoint?.Name ?? "laptop";
+        var tickLabel = $"{wake.TriggerName} · on {engineName}";
+        var tickId = heartbeatStore.StartTick(tickLabel, startedAt);
         var journalTool = new WriteJournalTool(heartbeatStore, tickId);
-        var cardTool = new LeaveCardTool(heartbeatStore, tickId);
-        var tickTools = readOnlyTools.Append(journalTool).Append(cardTool).ToList();
+        var cardTool = new LeaveCardTool(heartbeatStore, tickId, ignoreCardLimit: true);
+        var tickTools = wakeTools.Append(journalTool).Append(cardTool).ToList();
         var toolDefinitions = BuildToolDefinitions(tickTools);
         var steps = new List<ToolStep>();
         int? promptTokens = null;
@@ -75,7 +89,7 @@ public sealed class HeartbeatRunner
             var requestMessages = new JsonArray
             {
                 new JsonObject { ["role"] = "system", ["content"] = systemPrompt },
-                new JsonObject { ["role"] = "user", ["content"] = BuildTickPrompt(startedAt) },
+                new JsonObject { ["role"] = "user", ["content"] = BuildWakePrompt(wake, startedAt, engineName) },
             };
             var completedCalls = new HashSet<string>();
             var note = "";
@@ -88,13 +102,14 @@ public sealed class HeartbeatRunner
                 var responseMessage = await lmStudioClient.StreamCompletionAsync(
                     (JsonArray)requestMessages.DeepClone(),
                     offerTools ? (JsonArray)toolDefinitions.DeepClone() : null,
-                    ThinkingLevel.Off,
-                    (_, deltaText) =>
+                    ThinkingLevel.Light,
+                    (deltaKind, deltaText) =>
                     {
-                        answerCharacters += deltaText.Length;
+                        answerCharacters += deltaKind == LmStudioClient.ContentDelta ? deltaText.Length : 0;
                         return Task.FromResult(answerCharacters <= MaximumAnswerCharacters);
                     },
-                    cancellationToken);
+                    cancellationToken,
+                    endpoint: endpoint);
                 promptTokens = GetInteger(responseMessage["rhodes_prompt_tokens"]) ?? promptTokens;
 
                 var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
@@ -132,25 +147,30 @@ public sealed class HeartbeatRunner
             var outcome = cardTool.CardLeft ? HeartbeatOutcomes.Card : journalTool.EntryWritten ? HeartbeatOutcomes.Journal : usedTool ? HeartbeatOutcomes.Looked : HeartbeatOutcomes.Nothing;
             var shownNote = ShortenNote(note, outcome);
             heartbeatStore.FinishTick(tickId, stopwatch.Elapsed.TotalSeconds, outcome, shownNote, steps, promptTokens);
-            logger.LogInformation("Heartbeat tick {TickId} ({Trigger}): {Outcome} in {Seconds:0.0} s · {Note}", tickId, trigger, outcome, stopwatch.Elapsed.TotalSeconds, shownNote);
-            return new HeartbeatTick(tickId, startedAt, stopwatch.Elapsed.TotalSeconds, trigger, outcome, shownNote, steps, promptTokens);
+            logger.LogInformation("Wake {TickId} ({Trigger}, on {Engine}): {Outcome} in {Seconds:0.0} s · {Note}", tickId, wake.TriggerName, engineName, outcome, stopwatch.Elapsed.TotalSeconds, shownNote);
+            return new HeartbeatTick(tickId, startedAt, stopwatch.Elapsed.TotalSeconds, tickLabel, outcome, shownNote, steps, promptTokens);
         }
         catch (OperationCanceledException)
         {
-            heartbeatStore.FinishTick(tickId, stopwatch.Elapsed.TotalSeconds, HeartbeatOutcomes.Interrupted, "Stopped to make room for a chat.", steps, promptTokens);
-            logger.LogInformation("Heartbeat tick {TickId} stopped for a chat", tickId);
+            heartbeatStore.FinishTick(tickId, stopwatch.Elapsed.TotalSeconds, HeartbeatOutcomes.Interrupted, "Stopped to make room for a chat; it will run again.", steps, promptTokens);
+            logger.LogInformation("Wake {TickId} stopped for a chat", tickId);
+            throw;
+        }
+        catch (Exception exception) when (endpoint is not null && exception is HttpRequestException or InvalidOperationException or IOException)
+        {
+            heartbeatStore.FinishTick(tickId, stopwatch.Elapsed.TotalSeconds, HeartbeatOutcomes.Interrupted, "haven's engine stopped answering; it will run again.", steps, promptTokens);
             throw;
         }
         catch (Exception exception)
         {
             heartbeatStore.FinishTick(tickId, stopwatch.Elapsed.TotalSeconds, HeartbeatOutcomes.Failed, exception.Message, steps, promptTokens);
-            logger.LogWarning(exception, "Heartbeat tick {TickId} failed", tickId);
-            return new HeartbeatTick(tickId, startedAt, stopwatch.Elapsed.TotalSeconds, trigger, HeartbeatOutcomes.Failed, exception.Message, steps, promptTokens);
+            logger.LogWarning(exception, "Wake {TickId} failed", tickId);
+            return new HeartbeatTick(tickId, startedAt, stopwatch.Elapsed.TotalSeconds, tickLabel, HeartbeatOutcomes.Failed, exception.Message, steps, promptTokens);
         }
     }
 
     /// <summary>
-    /// The tick replaced the chat in llama-server's single cache slot. Re-reading the most recent chat now means
+    /// A wake on the laptop replaced the chat in llama-server's single cache slot. Re-reading the most recent chat now means
     /// Shapto's next message there is answered at normal speed instead of re-reading everything first.
     /// </summary>
     public async Task WarmUpLatestChatAsync(CancellationToken cancellationToken)
@@ -173,62 +193,73 @@ public sealed class HeartbeatRunner
     }
 
     /// <summary>
-    /// Everything she wakes up to. It goes in the user message so the system prompt stays her normal persona.
+    /// What she wakes up to. It goes in the user message so the system prompt stays her normal persona.
+    /// There's always a reason to be awake now, so "nothing" isn't offered as a normal answer.
     /// </summary>
-    private string BuildTickPrompt(DateTimeOffset now)
+    private string BuildWakePrompt(TriggerWake wake, DateTimeOffset now, string engineName)
     {
-        var recentChats = conversationStore.List(RecentChatCount);
         var builder = new StringBuilder();
-        builder.Append('[').Append(now.ToString("dddd yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)).Append(" · heartbeat");
-        if (recentChats.Count > 0)
-        {
-            builder.Append(" · Shapto's last chat activity ").Append(DescribeAge(now, recentChats[0].UpdatedAt.ToLocalTime())).Append(" ago");
-        }
-
-        builder.AppendLine("]");
-        builder.AppendLine("This is your own time between conversations. Shapto isn't here and nobody is waiting for a reply; they only see your journal and the one-line note you end with.");
+        builder.Append('[').Append(now.ToString("dddd yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)).Append(" · woken by a trigger · running on ").Append(engineName).AppendLine("]");
+        builder.AppendLine("Shapto isn't here and nobody is waiting for a reply. You were woken because a trigger he set up fired.");
         builder.AppendLine();
-
-        if (recentChats.Count == 0)
+        builder.Append("Trigger: \"").Append(wake.TriggerName).Append("\", fired ").Append(DescribeAge(now, wake.FiredAt)).AppendLine(" ago.");
+        builder.AppendLine("What it found:");
+        builder.AppendLine(wake.FoundText.Length > MaximumFoundCharacters ? wake.FoundText[..MaximumFoundCharacters] + "\n[…]" : wake.FoundText);
+        if (wake.Prompt.Length > 0)
         {
-            builder.AppendLine("There are no chats yet.");
+            builder.AppendLine();
+            builder.AppendLine("Shapto's instructions for this trigger:");
+            builder.AppendLine(wake.Prompt);
         }
-        else
+
+        AppendLatestChat(builder, now);
+        AppendJournal(builder);
+        AppendBrief(builder);
+
+        var lookupTools = string.Join(", ", wakeTools.Select(wakeTool => wakeTool.Name));
+        builder.AppendLine();
+        builder.AppendLine("What to do:");
+        builder.AppendLine($"1. Look into it first ({lookupTools}): check what the finding says is really so, and find the cause if you can. Quote what you saw; don't guess.");
+        builder.AppendLine("2. If Shapto should know or do something, leave one card with leave_card: what happened, what you found, and the next step. Cards from triggers always get into the brief.");
+        builder.AppendLine("3. If it's only worth remembering (it fixed itself, or it's a pattern you're starting to see), write one journal entry with write_journal instead.");
+        builder.AppendLine("Ending with neither is only right when you checked and it has already gone away; then your last line says what you checked.");
+        builder.AppendLine("You can't message Shapto, change memories or files, or restart things from here, so don't claim you did. Don't invent events.");
+        builder.AppendLine("End with one short line saying what you did, like \"Left a card: /DATA at 93%, mostly Minecraft backups.\"");
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// The newest chat in two lines, so a wake can connect to what Shapto was just doing ("the build you were fixing").
+    /// </summary>
+    private void AppendLatestChat(StringBuilder builder, DateTimeOffset now)
+    {
+        var latestSummary = conversationStore.List(1).FirstOrDefault();
+        var conversation = latestSummary is null ? null : conversationManager.Get(latestSummary.Id);
+        var lastUserMessage = conversation?.Messages.LastOrDefault(message => GetString(message["role"]) == "user");
+        if (latestSummary is null || lastUserMessage is null)
         {
-            builder.AppendLine("Recent chats, newest first:");
-            foreach (var chatSummary in recentChats)
-            {
-                AppendChat(builder, now, chatSummary);
-            }
+            return;
         }
 
         builder.AppendLine();
+        builder.Append("For context, Shapto's latest chat: \"").Append(latestSummary.Title.Length == 0 ? "untitled" : latestSummary.Title).Append("\", ").Append(DescribeAge(now, latestSummary.UpdatedAt.ToLocalTime())).AppendLine(" ago.");
+        builder.Append("He last said: ").AppendLine(Shorten(GetString(lastUserMessage["rhodes_display_text"]) ?? "", MaximumMessageCharacters));
+    }
+
+    private void AppendJournal(StringBuilder builder)
+    {
         var journalEntries = heartbeatStore.ListJournal(RecentJournalCount);
         if (journalEntries.Count == 0)
         {
-            builder.AppendLine("Your journal is empty so far.");
-        }
-        else
-        {
-            builder.AppendLine("Your latest journal entries (don't repeat them):");
-            foreach (var journalEntry in journalEntries)
-            {
-                builder.Append("- ").Append(journalEntry.WrittenAt.ToString("ddd dd MMM HH:mm", CultureInfo.InvariantCulture)).Append(": ").AppendLine(Shorten(journalEntry.Text, MaximumMessageCharacters));
-            }
+            return;
         }
 
-        AppendBrief(builder);
-
-        var lookupTools = string.Join(", ", readOnlyTools.Select(readOnlyTool => readOnlyTool.Name));
         builder.AppendLine();
-        builder.AppendLine("What you can do now:");
-        builder.AppendLine("- Nothing. Most of the time that's the right answer.");
-        builder.AppendLine($"- Look something up ({lookupTools}) if a chat left a question open that you could answer better next time.");
-        builder.AppendLine("- Write one journal entry with write_journal: something you noticed or thought about, as a note to yourself. Not a to-do list or questions for Shapto. Only if it's worth reading.");
-        builder.AppendLine("- Leave one card in the morning brief with leave_card, only if Shapto would be glad to find it when they're back.");
-        builder.AppendLine("You can't message Shapto, save memories or change anything from here, so don't claim you did. Don't invent events.");
-        builder.AppendLine("End with one short line saying what you did, like \"Nothing to do.\" or \"Wrote about the workbench idea.\"");
-        return builder.ToString();
+        builder.AppendLine("Your latest journal entries (don't repeat them):");
+        foreach (var journalEntry in journalEntries)
+        {
+            builder.Append("- ").Append(journalEntry.WrittenAt.ToString("ddd dd MMM HH:mm", CultureInfo.InvariantCulture)).Append(": ").AppendLine(Shorten(journalEntry.Text, MaximumMessageCharacters));
+        }
     }
 
     /// <summary>
@@ -238,7 +269,7 @@ public sealed class HeartbeatRunner
     {
         var activeCards = heartbeatStore.ListActiveBriefCards();
         builder.AppendLine();
-        builder.AppendLine(activeCards.Count == 0 ? "The morning brief is empty." : $"The morning brief has {activeCards.Count} of {LeaveCardTool.MaximumActiveCards} cards:");
+        builder.AppendLine(activeCards.Count == 0 ? "The morning brief is empty." : $"The morning brief has {activeCards.Count} cards (don't repeat one that's already there):");
         foreach (var activeCard in activeCards)
         {
             builder.Append("- \"").Append(activeCard.Title).AppendLine("\"");
@@ -258,45 +289,18 @@ public sealed class HeartbeatRunner
         }
     }
 
-    private void AppendChat(StringBuilder builder, DateTimeOffset now, ConversationSummary chatSummary)
-    {
-        builder.Append("- \"").Append(chatSummary.Title.Length == 0 ? "untitled" : chatSummary.Title).Append("\" · ").Append(DescribeAge(now, chatSummary.UpdatedAt.ToLocalTime())).AppendLine(" ago");
-        var conversation = conversationManager.Get(chatSummary.Id);
-        if (conversation is null)
-        {
-            return;
-        }
-
-        if (conversation.Summary.Length > 0)
-        {
-            builder.Append("  Summary: ").AppendLine(Shorten(conversation.Summary, MaximumSummaryCharacters));
-        }
-
-        var lastUserMessage = conversation.Messages.LastOrDefault(message => GetString(message["role"]) == "user");
-        var lastAnswer = conversation.Messages.LastOrDefault(message => GetString(message["role"]) == "assistant" && !string.IsNullOrWhiteSpace(GetString(message["content"])));
-        if (lastUserMessage is not null)
-        {
-            builder.Append("  Shapto last said: ").AppendLine(Shorten(GetString(lastUserMessage["rhodes_display_text"]) ?? "", MaximumMessageCharacters));
-        }
-
-        if (lastAnswer is not null)
-        {
-            builder.Append("  You last said: ").AppendLine(Shorten(GetString(lastAnswer["content"]) ?? "", MaximumMessageCharacters));
-        }
-    }
-
     private async Task<string> RunToolAsync(IReadOnlyList<ICoreTool> tickTools, string toolName, string argumentsText, CancellationToken cancellationToken)
     {
         var tool = tickTools.FirstOrDefault(candidateTool => candidateTool.Name == toolName);
         if (tool is null)
         {
-            return $"Error: \"{toolName}\" isn't available during a heartbeat. Available: {string.Join(", ", tickTools.Select(candidateTool => candidateTool.Name))}.";
+            return $"Error: \"{toolName}\" isn't available during a wake. Available: {string.Join(", ", tickTools.Select(candidateTool => candidateTool.Name))}.";
         }
 
         try
         {
             using var argumentsDocument = JsonDocument.Parse(string.IsNullOrWhiteSpace(argumentsText) ? "{}" : argumentsText);
-            // Nobody can be asked during a tick, so anything that needs approval only runs if Shapto has "always allowed" it.
+            // Nobody can be asked during a wake, so anything that needs approval only runs if Shapto has "always allowed" it.
             var refusal = await approvalService.CheckToolAsync(tool, argumentsDocument.RootElement, null, cancellationToken);
             return refusal ?? await tool.ExecuteAsync(argumentsDocument.RootElement, cancellationToken);
         }
@@ -310,7 +314,7 @@ public sealed class HeartbeatRunner
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            logger.LogWarning(exception, "Heartbeat tool {ToolName} failed", toolName);
+            logger.LogWarning(exception, "Wake tool {ToolName} failed", toolName);
             return $"Error: the tool failed ({exception.Message}).";
         }
     }
@@ -324,7 +328,7 @@ public sealed class HeartbeatRunner
         var closingLine = note.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
         if (closingLine.Length == 0)
         {
-            return outcome == HeartbeatOutcomes.Card ? "Left a card in the brief." : outcome == HeartbeatOutcomes.Journal ? "Wrote in her journal." : outcome == HeartbeatOutcomes.Looked ? "Looked a few things up." : "Nothing to do.";
+            return outcome == HeartbeatOutcomes.Card ? "Left a card in the brief." : outcome == HeartbeatOutcomes.Journal ? "Wrote in her journal." : outcome == HeartbeatOutcomes.Looked ? "Looked into it; it had gone away." : "Ended without looking into it.";
         }
 
         return Shorten(closingLine, 200);

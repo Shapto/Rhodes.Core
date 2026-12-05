@@ -15,11 +15,16 @@ public sealed class LeaveCardTool : ICoreTool
 
     private readonly HeartbeatStore heartbeatStore;
     private readonly long tickId;
+    private readonly bool ignoreCardLimit;
 
-    public LeaveCardTool(HeartbeatStore heartbeatStore, long tickId)
+    /// <summary>
+    /// ignoreCardLimit is for wakes from a trigger: what Shapto set a trigger for always gets through, even into a full brief.
+    /// </summary>
+    public LeaveCardTool(HeartbeatStore heartbeatStore, long tickId, bool ignoreCardLimit = false)
     {
         this.heartbeatStore = heartbeatStore;
         this.tickId = tickId;
+        this.ignoreCardLimit = ignoreCardLimit;
     }
 
     public bool CardLeft { get; private set; }
@@ -45,10 +50,10 @@ public sealed class LeaveCardTool : ICoreTool
     {
         if (CardLeft)
         {
-            throw new ToolArgumentException("One card per tick. End with your one-line note.");
+            throw new ToolArgumentException("One card per wake. End with your one-line note.");
         }
 
-        if (heartbeatStore.ListActiveBriefCards().Count >= MaximumActiveCards)
+        if (!ignoreCardLimit && heartbeatStore.ListActiveBriefCards().Count >= MaximumActiveCards)
         {
             throw new ToolArgumentException("The brief already has 4 cards. Leave it; Shapto hasn't caught up yet.");
         }

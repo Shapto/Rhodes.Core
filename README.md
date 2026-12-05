@@ -1,4 +1,4 @@
-# Rhodes.Core
+﻿# Rhodes.Core
 
 Rhodes.Core is the runtime engine behind Closure, a local-first AI assistant that runs inside the RhodesIsland workspace. It is a .NET 9 ASP.NET Core app that connects to a local model endpoint, manages conversations, stores memory and documents, coordinates file/workspace actions, and enforces approval gates before any risky operation is allowed.
 
@@ -16,7 +16,7 @@ Rhodes.Core gives Closure the following capabilities:
 - operate safely on a workspace with file read/write/edit/delete, repo cloning, and command execution
 - run Python in a restricted sandbox for exact numeric and data work
 - enforce approval rules for web requests, command execution, file writes, and other risky actions
-- run background heartbeat cycles that wake the assistant when the user has been away
+- wake the assistant when a trigger fires (haven's disks or containers, a log, a git push, a page, a script, a schedule), set up on the Triggers page
 - expose a web UI for chat, approvals, memory, journal, tests, and dashboard status
 - track model health, memory health, and app activity with persistent status data
 
@@ -69,12 +69,23 @@ The app exposes a broad tool set to the model, including:
 - access gate for the web app with token-based auth and localhost allowance
 - strict rules around tool execution so write/command tools are only allowed from a chat flow
 
-### Heartbeat / autonomy
+### Triggers / autonomy
 
-- background heartbeat runner to wake Closure after inactivity
-- brief cards and journal entries for assistant activity
-- model availability checks before chat or heartbeat wake-ups
-- activity tracking so Closure can decide whether it should self-activate
+- triggers instead of a timer: plain-code checks on an interval (and right after the laptop wakes), configured in the web UI
+- built-in kinds (haven metric, haven container, log watch, git remote, http, schedule) plus script triggers from `Data/triggers`, so new checks need no rebuild
+- a fired trigger leaves a card, logs it, or wakes Closure with the finding and its own prompt
+- Closure A and B: with haven's llama.cpp engine up, wakes and Little Handy run there (Closure B), in parallel with chats on the laptop (Closure A); with it down, everything falls back to the laptop, where wakes wait for quiet and stop for chats
+- brief cards and journal entries for what she found
+
+### Closure B: background jobs and /goal
+
+- Closure B is Little Handy grown up: a stateless worker whose whole character is `Data/closure-b.md` (an optional first line `name: …` names him), read fresh for every job, so it's edited like `persona.md` with no rebuild; both can be edited on the CLOSURE B page
+- `little_handy` stays the blocking helper inside Closure A's turn; `dispatch_job` gives B background work and returns at once, and B's report reaches A in her next turn as a "finished jobs" block; `check_job`, `list_jobs` and `cancel_job` follow it
+- each job keeps a notes file (`Data/jobs/{id}.md`), so a job stopped by a chat (on the laptop) or a crash carries on from its notes
+- B may delegate one level deep (`ask_helper`), for context isolation only
+- `/goal` in a chat: A sets it up with `start_goal` (workspace folder, a check command, a round and time budget), Shapto approves it once, and B works in rounds until the check Rhodes runs exits 0; it stops on budget or when it stops making progress
+- approvals from work without a chat stream (B's jobs, trigger wakes) wait in `GET /approvals/pending`, which the chat page and ShapBot poll and show with the usual buttons; agents never approve each other
+- B's engine is the `[helper]` section of `Data/engines.ini` (url, model, context, enabled), with a cached `/health` check; haven and the laptop each run one piece of background work at a time
 
 ### Testing and validation
 
@@ -136,7 +147,10 @@ Paths from the browser can't leave their root: `../` and links that point outsid
 - `Chat/` — chat loop, conversation state, titles, compaction, status, and streaming logic
 - `Memory/` — memory store, memory ranking, review, and retrieval logic
 - `Documents/` — document stores, document maps, search/read functionality
-- `Heartbeat/` — heartbeat loop, activity tracking, journal/brief cards, background behavior
+- `Heartbeat/` — the wake runner, activity tracking, journal/brief cards
+- `Triggers/` — trigger store, check kinds, and the service that checks them and hands wakes to Closure A or B
+- `Agents/` — Closure B: his persona file, the shared worker loop, jobs and goals, and A's job tools
+- `Engines/HelperEngine.cs` — Closure B's engine on haven, with a cached health check
 - `Tools/` — tool implementations and tool abstractions
 - `Web/` — web fetching, GitHub page extraction, and web reader code
 - `Workspace/` — workspace folder utilities and file-system operations
@@ -223,7 +237,7 @@ Common configuration areas include:
 - approval service and approval rules
 - model status monitoring
 - web and GitHub readers
-- heartbeat runner and hosted service
+- trigger service, helper engine and wake runner
 - security access gate
 - workspace and tool providers
 

@@ -1,0 +1,209 @@
+/* Rhodes Triggers page: the trigger list and editor on the left; engines, recent fires and scripts on the right.
+   Uses rhodes.css and home.css pieces. */
+
+.has-picture-closure .portrait.triggers-portrait {
+    background-image: none;
+    color: var(--accent);
+}
+
+.trigger-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.trigger-list,
+.fired-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.trigger-row-item,
+.fired-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    background: var(--panel-raised);
+}
+
+    .trigger-row-item.disabled {
+        opacity: 0.55;
+    }
+
+.trigger-dot {
+    color: var(--text-faint);
+}
+
+.trigger-row-item[data-state="ok"] .trigger-dot {
+    color: #a8d8a0;
+}
+
+.trigger-row-item[data-state="bad"] .trigger-dot {
+    color: var(--warning);
+}
+
+.trigger-row-item[data-state="error"] .trigger-dot {
+    color: var(--danger);
+}
+
+.trigger-name {
+    color: var(--text-strong);
+    font-weight: 500;
+}
+
+.trigger-action {
+    color: var(--accent);
+}
+
+.trigger-meta {
+    font-size: 11px;
+    color: var(--text-faint);
+}
+
+.trigger-text {
+    margin: 0;
+    font: 12px/1.45 'JetBrains Mono', monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* ---------- editor ---------- */
+
+.trigger-form,
+.trigger-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.trigger-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 16px;
+}
+
+.trigger-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+    .trigger-field[hidden] {
+        display: none;
+    }
+
+.setting-key {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: var(--text-faint);
+}
+
+.trigger-help {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+    .trigger-help code {
+        font-size: 11px;
+        color: var(--text-body);
+    }
+
+.trigger-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-body);
+}
+
+/* rhodes.css sizes every textarea for the chat box; these are ordinary fields. */
+.trigger-prompt,
+.script-text {
+    flex: none;
+    width: 100%;
+    max-height: none;
+    resize: vertical;
+}
+
+.script-text {
+    min-height: 260px;
+    font: 12px/1.5 'JetBrains Mono', monospace;
+    white-space: pre;
+    tab-size: 4;
+}
+
+#editorMessage.error {
+    color: var(--danger);
+}
+
+/* ---------- side panels ---------- */
+
+.engine-status {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 12px;
+    margin: 0;
+    font-size: 12px;
+}
+
+    .engine-status dt {
+        color: var(--text-faint);
+    }
+
+    .engine-status dd {
+        margin: 0;
+        overflow-wrap: anywhere;
+    }
+
+.engine-good {
+    color: #a8d8a0;
+}
+
+.engine-warning {
+    color: var(--warning);
+}
+
+.engine-muted {
+    color: var(--text-muted);
+}
+
+.script-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.script-item {
+    padding: 4px 8px;
+    border: 1px solid var(--line);
+    background: var(--ground);
+    color: var(--text-body);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+    .script-item:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+    }
+
+.script-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+    .script-editor[hidden] {
+        display: none;
+    }
+
+.bench-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-faint);
+}

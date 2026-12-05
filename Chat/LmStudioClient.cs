@@ -108,14 +108,16 @@ public sealed class LmStudioClient
     /// and returns false to stop generation early. Returns the whole assistant message at the end.
     /// Pass null for toolDefinitions to force a plain-text answer.
     /// samplingAdjustments (e.g. a scratch chat's own temperature) win over both the presets and the model's own sampling.
+    /// endpoint sends the request somewhere other than the laptop's active engine (Closure B's engine on haven, a
+    /// llama-server): Qwen's sampling presets are used there, and nothing about it is counted in the laptop's statistics.
     /// </summary>
-    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null)
+    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null, EngineEndpoint? endpoint = null)
     {
         var requestBody = new JsonObject
         {
             // The router picks the model by this name (its [section] in models.ini); a single-model llama-server ignores it.
             // RustingStrata gets the loaded file's name, so it never swaps models because of it.
-            ["model"] = modelManager.RequestModelName,
+            ["model"] = endpoint?.ModelName ?? modelManager.RequestModelName,
             ["messages"] = messages,
             ["stream"] = true,
             ["stream_options"] = new JsonObject { ["include_usage"] = true },
@@ -126,7 +128,7 @@ public sealed class LmStudioClient
         }
         // A model that sets its own sampling (rhodes.* in strata-models.ini) gets exactly that at every thinking level;
         // the presets are Qwen's recommendations and can push other models into loops (low temperature, no penalties).
-        var sampling = modelManager.SamplingOverride ?? (thinkingLevel switch
+        var sampling = (endpoint is null ? modelManager.SamplingOverride : null) ?? (thinkingLevel switch
         {
             ThinkingLevel.Off => InstantSampling,
             ThinkingLevel.Code => CodeSampling,
@@ -161,7 +163,7 @@ public sealed class LmStudioClient
                 requestBody["chat_template_kwargs"] = new JsonObject { ["reasoning_effort"] = reasoningEffort };
             }
 
-            if (engineManager.ThinkingStyle == ThinkingStyles.RustingStrata)
+            if (endpoint is null && engineManager.ThinkingStyle == ThinkingStyles.RustingStrata)
             {
                 // RustingStrata ends the thinking block itself once thinking_budget tokens are used; it has no budget message.
                 requestBody["thinking_budget"] = thinkingBudget;
@@ -175,7 +177,7 @@ public sealed class LmStudioClient
         // While the prompt is read nothing streams, so the chat page would only say "waiting…". Both engines can tell
         // how far along they are: llama-server in the stream itself (return_progress), RustingStrata in its log.
         var emitEvent = ToolContext.EmitEvent;
-        var isStrata = engineManager.IsStrata;
+        var isStrata = endpoint is null && engineManager.IsStrata;
         if (emitEvent is not null && !isStrata)
         {
             requestBody["return_progress"] = true;
@@ -187,13 +189,13 @@ public sealed class LmStudioClient
             : Task.CompletedTask;
 
         var stopwatch = Stopwatch.StartNew();
-        using var request = new HttpRequestMessage(HttpMethod.Post, engineManager.BaseUrl + "/chat/completions")
+        using var request = new HttpRequestMessage(HttpMethod.Post, (endpoint?.BaseUrl ?? engineManager.BaseUrl) + "/chat/completions")
         {
             Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json"),
         };
         try
         {
-            return await ReadCompletionAsync(request, stopwatch, onDelta, emitEvent, progressStop, cancellationToken);
+            return await ReadCompletionAsync(request, stopwatch, onDelta, emitEvent, progressStop, endpoint?.Name, cancellationToken);
         }
         finally
         {
@@ -202,7 +204,7 @@ public sealed class LmStudioClient
         }
     }
 
-    private async Task<JsonObject> ReadCompletionAsync(HttpRequestMessage request, Stopwatch stopwatch, Func<string, string, Task<bool>> onDelta, Func<ChatEvent, Task>? emitEvent, CancellationTokenSource progressStop, CancellationToken cancellationToken)
+    private async Task<JsonObject> ReadCompletionAsync(HttpRequestMessage request, Stopwatch stopwatch, Func<string, string, Task<bool>> onDelta, Func<ChatEvent, Task>? emitEvent, CancellationTokenSource progressStop, string? endpointName, CancellationToken cancellationToken)
     {
         using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -278,7 +280,8 @@ public sealed class LmStudioClient
         }
 
         logger.LogInformation(
-            "Completion in {Seconds:F1} s (first token {FirstTokenSeconds:F1} s): {PromptTokens} prompt tokens ({CachedTokens} cached), {CompletionTokens} generated{StoppedNote}",
+            "Completion{OnEngine} in {Seconds:F1} s (first token {FirstTokenSeconds:F1} s): {PromptTokens} prompt tokens ({CachedTokens} cached), {CompletionTokens} generated{StoppedNote}",
+            endpointName is null ? "" : " on " + endpointName,
             stopwatch.Elapsed.TotalSeconds,
             firstTokenSeconds,
             usage?["prompt_tokens"],
@@ -286,7 +289,8 @@ public sealed class LmStudioClient
             usage?["completion_tokens"],
             keepReading ? "" : ", stopped early");
 
-        var tokensPerSecond = RecordSpeed(usage, timings, stopwatch.Elapsed.TotalSeconds, firstTokenSeconds);
+        // haven's speed isn't the laptop's: only the laptop engine's replies update the dashboard's tok/s.
+        var tokensPerSecond = RecordSpeed(usage, timings, stopwatch.Elapsed.TotalSeconds, firstTokenSeconds, updateDashboard: endpointName is null);
 
         var message = BuildMessage(contentBuilder, reasoningBuilder, toolCallParts);
         message["rhodes_prompt_tokens"] = usage?["prompt_tokens"]?.DeepClone();
@@ -372,7 +376,7 @@ public sealed class LmStudioClient
     /// Uses llama-server's own measurement when it sends one; otherwise generated tokens over the time after the first token.
     /// Returns this request's speed, or null if it generated too little to measure.
     /// </summary>
-    private double? RecordSpeed(JsonNode? usage, JsonNode? timings, double totalSeconds, double? firstTokenSeconds)
+    private double? RecordSpeed(JsonNode? usage, JsonNode? timings, double totalSeconds, double? firstTokenSeconds, bool updateDashboard)
     {
         var completionTokens = GetDouble(usage?["completion_tokens"]);
         if (completionTokens is null || completionTokens < MinimumTokensForSpeed)
@@ -383,7 +387,11 @@ public sealed class LmStudioClient
         var generationSeconds = totalSeconds - (firstTokenSeconds ?? 0);
         var measuredSpeed = GetDouble(timings?["predicted_per_second"]);
         var tokensPerSecond = measuredSpeed ?? (generationSeconds > 0 ? completionTokens / generationSeconds : null);
-        LastTokensPerSecond = tokensPerSecond ?? LastTokensPerSecond;
+        if (updateDashboard)
+        {
+            LastTokensPerSecond = tokensPerSecond ?? LastTokensPerSecond;
+        }
+
         return tokensPerSecond;
     }
 

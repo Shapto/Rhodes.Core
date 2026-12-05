@@ -19,21 +19,21 @@ public sealed class ChatTitlingService : BackgroundService
     private readonly ConversationManager conversationManager;
     private readonly ActivityTracker activityTracker;
     private readonly ModelStatusMonitor modelStatusMonitor;
-    private readonly HeartbeatService heartbeatService;
+    private readonly Rhodes.Core.Triggers.TriggerService triggerService;
     private readonly HeartbeatRunner heartbeatRunner;
     private readonly ILogger<ChatTitlingService> logger;
     private readonly TimeSpan quietTime;
 
     private volatile bool isRunning;
 
-    public ChatTitlingService(ChatTitler chatTitler, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, HeartbeatService heartbeatService, HeartbeatRunner heartbeatRunner, IConfiguration configuration, ILogger<ChatTitlingService> logger)
+    public ChatTitlingService(ChatTitler chatTitler, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, Rhodes.Core.Triggers.TriggerService triggerService, HeartbeatRunner heartbeatRunner, IConfiguration configuration, ILogger<ChatTitlingService> logger)
     {
         this.chatTitler = chatTitler;
         this.conversationStore = conversationStore;
         this.conversationManager = conversationManager;
         this.activityTracker = activityTracker;
         this.modelStatusMonitor = modelStatusMonitor;
-        this.heartbeatService = heartbeatService;
+        this.triggerService = triggerService;
         this.heartbeatRunner = heartbeatRunner;
         this.logger = logger;
         quietTime = TimeSpan.FromMinutes(configuration.GetValue("Chat:TitleAfterQuietMinutes", 2));
@@ -67,7 +67,7 @@ public sealed class ChatTitlingService : BackgroundService
     private async Task TitleOneChatAsync(CancellationToken stoppingToken)
     {
         var isQuiet = DateTimeOffset.Now - activityTracker.LastActivityAt >= quietTime && !activityTracker.IsChatRunning;
-        if (!isQuiet || heartbeatService.GetStatus().Running || modelStatusMonitor.Current.State != ModelStates.Online)
+        if (!isQuiet || triggerService.IsLaptopWakeRunning || modelStatusMonitor.Current.State != ModelStates.Online)
         {
             return;
         }

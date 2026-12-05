@@ -1,0 +1,64 @@
+/* Rhodes chat page: cards and notices from work without a chat stream of its own (Closure B's jobs, trigger wakes). */
+
+.background-area {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    max-width: var(--chat-width);
+    margin: 0 auto;
+    box-sizing: border-box;
+}
+
+    .background-area:empty {
+        display: none;
+    }
+
+.job-notice {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    background: var(--panel-raised);
+    font-size: 11px;
+    color: var(--text-body);
+}
+
+    .job-notice .dot {
+        color: var(--accent);
+    }
+
+    .job-notice > span:nth-child(2) {
+        flex: 1;
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+
+.job-notice-link {
+    color: var(--accent-link);
+    text-decoration: none;
+}
+
+.job-notice-dismiss {
+    border: 0;
+    background: none;
+    color: var(--text-faint);
+    font-size: 14px;
+    cursor: pointer;
+}
+
+    .job-notice-dismiss:hover {
+        color: var(--text-strong);
+    }
+
+/* Six pages no longer fit next to her name in the chat header: the model chip goes (MODULES on the right shows the same),
+   and the page links sit a little closer together. */
+main > header .model-chip {
+    display: none;
+}
+
+main > header .page-switch a {
+    padding: 0 9px;
+    letter-spacing: 0.1em;
+}

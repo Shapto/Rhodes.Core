@@ -1008,6 +1008,16 @@ async function sendMessage(messageText, attachmentsToSend, options) {
             case 'journal':
                 for (const entryText of JSON.parse(chatEvent.text)) addJournalChip(closureMessage, entryText);
                 break;
+            case 'jobs':
+                // Closure B's finished jobs, handed to her with this message.
+                for (const finishedJob of JSON.parse(chatEvent.text)) {
+                    const chipElement = createElementBefore(closureMessage.workedDetails, 'span', 'memory-chip journal-chip');
+                    addElement(chipElement, 'span', 'dot', '● ');
+                    chipElement.appendChild(document.createTextNode('FROM CLOSURE B · #' + finishedJob.id + ' ' + finishedJob.title + ' · ' + finishedJob.status + (finishedJob.outcome ? ' · ' + finishedJob.outcome : '')));
+                    if (typeof markJobNoticeSeen === 'function') markJobNoticeSeen(finishedJob.id);
+                    document.querySelectorAll('.job-notice[data-job-id="' + finishedJob.id + '"]').forEach(noticeElement => noticeElement.remove());
+                }
+                break;
             case 'questions':
                 addQuestionCard(closureMessage, JSON.parse(chatEvent.text), false);
                 break;

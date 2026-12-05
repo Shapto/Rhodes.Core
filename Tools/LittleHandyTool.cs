@@ -5,21 +5,19 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Rhodes.Core.Approvals;
 using Rhodes.Core.Chat;
+using Rhodes.Core.Engines;
 
 namespace Rhodes.Core.Tools
 {
     /// <summary>
-    /// Little Handy, Closure's helper. She hands him one self-contained job (dig something up, give an overview, review code);
-    /// he works it in his own fresh context with read-only tools and hands back a short report, so the digging never fills her chat.
+    /// Little Handy: Closure B, used blocking inside Closure A's turn. She hands him one self-contained job (dig something up,
+    /// give an overview, review code); he works it in his own fresh context with read-only tools and hands back a short report,
+    /// so the digging never fills her chat. His character is Data/closure-b.md. For work she doesn't wait on, she uses dispatch_job.
     /// One job at a time. His steps show in her trail, and anything that needs approval asks Shapto as usual, marked as his.
     /// </summary>
     public sealed partial class LittleHandyTool : ICoreTool
     {
         private const int MaximumSteps = 20;
-        private const int MaximumReportCharacters = 10000;
-        private const int MaximumShownResultCharacters = 400;
-        private const double ContextLimit = 0.75;
-        private const string AskedBy = "Little Handy";
 
         private static readonly HashSet<string> HandyToolNames =
         [
@@ -66,27 +64,18 @@ namespace Rhodes.Core.Tools
                 "Only if every claim is VERIFIED, end your report with the line " + AllClaimsVerifiedMarker + " on its own. Otherwise don't write that word anywhere.",
         };
 
-        private const string SystemPrompt =
-            "You are Little Handy, Closure's helper. Closure is an AI who works with Shapto; she hands you one job at a time and you report back to her. " +
-            "You work alone with read-only tools: you can't change anything, and you can't see her chat, only the task she gave you.\n" +
-            "Use your tools thoroughly before you conclude, and never claim to have read something you didn't. " +
-            "When you're done, write the report: what you found, with file paths and line numbers, message numbers or links; then anything you couldn't check. " +
-            "No greetings or filler. Under 600 words unless the job really needs more.";
-
         private readonly IServiceProvider serviceProvider;
-        private readonly LmStudioClient lmStudioClient;
-        private readonly ApprovalService approvalService;
+        private readonly Agents.WorkerRunner workerRunner;
+        private readonly HelperEngine helperEngine;
         private readonly ILogger<LittleHandyTool> logger;
-        private readonly int contextTokens;
         private readonly SemaphoreSlim jobLock = new(1, 1);
 
-        public LittleHandyTool(IServiceProvider serviceProvider, LmStudioClient lmStudioClient, ApprovalService approvalService, IConfiguration configuration, ILogger<LittleHandyTool> logger)
+        public LittleHandyTool(IServiceProvider serviceProvider, Agents.WorkerRunner workerRunner, HelperEngine helperEngine, ILogger<LittleHandyTool> logger)
         {
             this.serviceProvider = serviceProvider;
-            this.lmStudioClient = lmStudioClient;
-            this.approvalService = approvalService;
+            this.workerRunner = workerRunner;
+            this.helperEngine = helperEngine;
             this.logger = logger;
-            contextTokens = configuration.GetValue("Chat:ContextTokens", 64000);
         }
 
         public string Name => "little_handy";
@@ -244,137 +233,48 @@ namespace Rhodes.Core.Tools
             return lastLine == AllClaimsVerifiedMarker && !Regex.IsMatch(report, @"\b(WRONG|UNVERIFIED)\b");
         }
 
+        /// <summary>
+        /// One blocking job inside Closure A's turn, run by Closure B's loop (WorkerRunner): on haven when its engine is up and
+        /// free, else on the laptop. His steps show in her trail; his approval cards appear in her stream, labelled with his name.
+        /// </summary>
         private async Task<string> RunJobAsync(string task, string mode, string modeInstruction, CancellationToken cancellationToken)
         {
-            var stopwatch = Stopwatch.StartNew();
             var emitEvent = ToolContext.EmitEvent;
             // What he looks up doesn't count as read by her: she only sees his summary, not the memories.
             ToolContext.ReadMemoryIds = null;
-            var handyTools = serviceProvider.GetServices<ICoreTool>()
+            var readTools = serviceProvider.GetServices<ICoreTool>()
                 .Where(coreTool => HandyToolNames.Contains(coreTool.Name))
                 .ToList();
-            var toolDefinitions = BuildToolDefinitions(handyTools);
-            var jobText = $"Job ({mode}): {task}\n\n{modeInstruction}";
-            if (mode == "review")
-            {
-                // He can't see her system prompt, so a review gets Shapto's code style handed to it.
-                var codeStyle = await Chat.SystemPrompt.LoadCodeStyleAsync(cancellationToken);
-                if (codeStyle.Length > 0)
-                {
-                    jobText += "\n\nAlso check the code against Shapto's code style below, and list style problems separately from real bugs.\n\n" + codeStyle;
-                }
-            }
+            var jobText = "Closure handed you this job in the middle of her chat with Shapto and is waiting for your report. " +
+                "You have read-only tools and can't see her chat, only this task.\n\n" +
+                $"Job ({mode}): {task}\n\n{modeInstruction}";
 
-            var requestMessages = new JsonArray
-            {
-                new JsonObject { ["role"] = "system", ["content"] = SystemPrompt },
-                new JsonObject { ["role"] = "user", ["content"] = jobText },
-            };
-            var completedCalls = new HashSet<string>();
-            var stepCount = 0;
-            var previousRequestCharacters = 0;
-            int? previousPromptTokens = null;
-            await EmitAsync(emitEvent, new ChatEvent("status", $"little handy: starting ({mode})…"));
-
-            for (var stepNumber = 0; stepNumber <= MaximumSteps; stepNumber++)
-            {
-                var requestCharacters = requestMessages.ToJsonString().Length;
-                var estimatedTokens = previousRequestCharacters > 0 && previousPromptTokens is { } knownTokens ? (double)requestCharacters * knownTokens / previousRequestCharacters : requestCharacters / 3.5;
-                var contextNearlyFull = estimatedTokens > contextTokens * ContextLimit;
-                var offerTools = stepNumber < MaximumSteps && !contextNearlyFull;
-                var stepMessages = (JsonArray)requestMessages.DeepClone();
-                if (!offerTools)
-                {
-                    stepMessages.Add(new JsonObject { ["role"] = "user", ["content"] = "No more tool calls. Write your report now from what you found, and list what you didn't get to." });
-                }
-
-                var responseMessage = await lmStudioClient.StreamCompletionAsync(stepMessages, offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, mode is "review" or "verify" ? ThinkingLevel.Code : ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken);
-                previousRequestCharacters = requestCharacters;
-                previousPromptTokens = GetInteger(responseMessage["rhodes_prompt_tokens"]) ?? previousPromptTokens;
-                var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
-                var toolCalls = responseMessage["tool_calls"] as JsonArray;
-                if (!offerTools || toolCalls is not { Count: > 0 })
-                {
-                    logger.LogInformation("Little Handy finished a {Mode} job: {Steps} tool calls in {Seconds:0.0} s", mode, stepCount, stopwatch.Elapsed.TotalSeconds);
-                    var report = answer.Length > MaximumReportCharacters ? answer[..MaximumReportCharacters] + "\n[report cut short]" : answer;
-                    return $"Little Handy's report ({stepCount} tool calls, {stopwatch.Elapsed.TotalSeconds:0} s):\n{(report.Length == 0 ? "(he came back without a report)" : report)}";
-                }
-
-                requestMessages.Add(new JsonObject { ["role"] = "assistant", ["content"] = answer, ["tool_calls"] = toolCalls.DeepClone() });
-                foreach (var toolCall in toolCalls)
-                {
-                    var toolName = GetString(toolCall!["function"]?["name"]) ?? "";
-                    var argumentsNode = toolCall["function"]?["arguments"];
-                    var argumentsText = argumentsNode is JsonValue argumentsValue && argumentsValue.TryGetValue<string>(out var argumentsString) ? argumentsString : argumentsNode?.ToJsonString() ?? "{}";
-                    await EmitAsync(emitEvent, new ChatEvent("status", $"little handy: {toolName}…"));
-                    var result = completedCalls.Add(toolName + "\n" + argumentsText) ? await RunToolAsync(handyTools, toolName, argumentsText, emitEvent, cancellationToken) : "You already made this exact call; use the result above.";
-                    stepCount++;
-                    var shownResult = result.Length > MaximumShownResultCharacters ? result[..MaximumShownResultCharacters] + "…" : result;
-                    await EmitAsync(emitEvent, new ChatEvent("tool", argumentsText, "handy · " + toolName, shownResult));
-                    requestMessages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = GetString(toolCall["id"]), ["content"] = result });
-                }
-            }
-
-            return "Error: Little Handy didn't finish.";
-        }
-
-        private async Task<string> RunToolAsync(IReadOnlyList<ICoreTool> handyTools, string toolName, string argumentsText, Func<ChatEvent, Task>? emitEvent, CancellationToken cancellationToken)
-        {
-            var tool = handyTools.FirstOrDefault(candidateTool => candidateTool.Name == toolName);
-            if (tool is null)
-            {
-                return $"Error: \"{toolName}\" isn't one of your tools. You have: {string.Join(", ", handyTools.Select(candidateTool => candidateTool.Name))}.";
-            }
-
+            // haven is shared with background jobs: if one is running there, he works on the laptop rather than wait behind it.
+            var holdsHaven = await helperEngine.HavenLock.WaitAsync(0, cancellationToken);
             try
             {
-                using var argumentsDocument = JsonDocument.Parse(string.IsNullOrWhiteSpace(argumentsText) ? "{}" : argumentsText);
-                var refusal = await approvalService.CheckToolAsync(tool, argumentsDocument.RootElement, emitEvent, cancellationToken, AskedBy);
-                return refusal ?? await tool.ExecuteAsync(argumentsDocument.RootElement, cancellationToken);
-            }
-            catch (JsonException)
-            {
-                return "Error: the arguments weren't valid JSON.";
-            }
-            catch (ToolArgumentException exception)
-            {
-                return $"Error: {exception.Message}";
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                logger.LogWarning(exception, "Little Handy's {ToolName} failed", toolName);
-                return $"Error: the tool failed ({exception.Message}).";
-            }
-        }
-
-        private static Task EmitAsync(Func<ChatEvent, Task>? emitEvent, ChatEvent chatEvent)
-        {
-            return emitEvent is null ? Task.CompletedTask : emitEvent(chatEvent);
-        }
-
-        private static JsonArray BuildToolDefinitions(IEnumerable<ICoreTool> coreTools)
-        {
-            var definitions = new JsonArray();
-            foreach (var coreTool in coreTools)
-            {
-                definitions.Add(new JsonObject
+                var helperEndpoint = holdsHaven ? await helperEngine.GetIfAvailableAsync(cancellationToken) : null;
+                if (helperEndpoint is not null)
                 {
-                    ["type"] = "function",
-                    ["function"] = new JsonObject { ["name"] = coreTool.Name, ["description"] = coreTool.Description, ["parameters"] = coreTool.ParametersSchema },
-                });
+                    helperEngine.SetBusy(true, "Little Handy · " + mode);
+                }
+
+                var handyTools = readTools
+                    .Append(new Agents.AskHelperTool(workerRunner, readTools, () => helperEndpoint, fallBackToLaptop: true))
+                    .ToList();
+                var thinkingLevel = mode is "review" or "verify" ? ThinkingLevel.Code : ThinkingLevel.Light;
+                var request = new Agents.WorkerRequest(jobText, handyTools, thinkingLevel, MaximumSteps, emitEvent, "little handy", FallBackToLaptop: true);
+                var result = await workerRunner.RunAsync(request, helperEndpoint, cancellationToken);
+                return $"Little Handy's report ({result.ToolCallCount} tool calls, {result.Seconds:0} s{(result.Engine == "haven" ? ", on haven" : "")}):\n{result.Report}";
             }
-
-            return definitions;
-        }
-
-        private static string? GetString(JsonNode? node)
-        {
-            return node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
-        }
-
-        private static int? GetInteger(JsonNode? node)
-        {
-            return node is JsonValue value && value.TryGetValue<int>(out var number) ? number : null;
+            finally
+            {
+                if (holdsHaven)
+                {
+                    helperEngine.SetBusy(true, null);
+                    helperEngine.HavenLock.Release();
+                }
+            }
         }
 
         [GeneratedRegex(@"```[^\n]*\n(?<code>.*?)```", RegexOptions.Singleline)]

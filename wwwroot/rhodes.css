@@ -1392,6 +1392,7 @@ textarea {
         letter-spacing: 0.14em;
         color: var(--text-muted);
         text-decoration: none;
+        white-space: nowrap;
     }
 
         .page-switch a:hover {

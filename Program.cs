@@ -10,6 +10,7 @@ using Rhodes.Core.Workspace;
 using System.Reflection.PortableExecutable;
 using System.Text.Json;
 using Rhodes.Core.Heartbeat;
+using Rhodes.Core.Triggers;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true);
@@ -60,7 +61,19 @@ builder.Services.AddSingleton<ICoreTool, EditFileTool>();
 builder.Services.AddSingleton<ICoreTool, DeleteFileTool>();
 builder.Services.AddSingleton<ICoreTool, RunCommandTool>();
 builder.Services.AddSingleton<ICoreTool, CloneRepoTool>();
+// Closure B: his character is Data/closure-b.md (read fresh every job), his loop is WorkerRunner. Little Handy is B used
+// blocking inside A's turn; dispatch_job and start_goal hand him background work that JobService runs.
+Rhodes.Core.Agents.ClosureBPersona.EnsureFile(dataFolder);
+builder.Services.AddSingleton<Rhodes.Core.Agents.WorkerRunner>();
+builder.Services.AddSingleton(new Rhodes.Core.Agents.JobStore(Path.Combine(dataFolder, "rhodes.db"), Path.Combine(dataFolder, "jobs")));
+builder.Services.AddSingleton<Rhodes.Core.Agents.JobService>();
+builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<Rhodes.Core.Agents.JobService>());
 builder.Services.AddSingleton<ICoreTool, LittleHandyTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.DispatchJobTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.StartGoalTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.CheckJobTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.ListJobsTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.CancelJobTool>();
 
 // haven, the home server: status, containers and approved commands over SSH with this computer's existing key.
 builder.Services.AddSingleton<HavenConnection>();
@@ -186,12 +199,16 @@ builder.Services.AddSingleton(serviceProvider => new ChatLoop(
     builder.Configuration.GetValue("Chat:MaximumThinkingCharacters", 24000),
     serviceProvider.GetRequiredService<ModelManager>(),
     serviceProvider.GetRequiredService<ReviewDefaults>(),
-    serviceProvider.GetRequiredService<ILogger<ChatLoop>>()));
+    serviceProvider.GetRequiredService<ILogger<ChatLoop>>(),
+    serviceProvider.GetRequiredService<Rhodes.Core.Agents.JobStore>()));
 
 builder.Services.AddSingleton<ChatTitler>();
 builder.Services.AddSingleton<RunningTurns>();
 
-// The heartbeat: Closure wakes on her own when Shapto has been away a while (see HeartbeatService for the rules).
+// Closure B's engine on haven (see HelperEngine): background work runs there when it's up, next to Closure A on the laptop.
+builder.Services.AddSingleton<Rhodes.Core.Engines.HelperEngine>();
+
+// Wakes: Closure is woken by triggers Shapto sets up on the Triggers page (see TriggerService), not on a timer.
 builder.Services.AddSingleton<ActivityTracker>();
 builder.Services.AddSingleton(new HeartbeatStore(Path.Combine(Path.GetDirectoryName(databasePath)!, "rhodes.db")));
 builder.Services.AddSingleton(serviceProvider => new HeartbeatRunner(
@@ -205,8 +222,19 @@ builder.Services.AddSingleton(serviceProvider => new HeartbeatRunner(
     personaPath,
     builder.Configuration.GetValue("Heartbeat:AllowWeb", false),
     serviceProvider.GetRequiredService<ILogger<HeartbeatRunner>>()));
-builder.Services.AddSingleton<HeartbeatService>();
-builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<HeartbeatService>());
+var triggerScriptsFolder = Path.Combine(dataFolder, "triggers");
+var triggerStore = new TriggerStore(Path.Combine(dataFolder, "rhodes.db"));
+TriggerService.SeedDefaults(triggerStore, triggerScriptsFolder);
+builder.Services.AddSingleton(triggerStore);
+builder.Services.AddSingleton<ITriggerCheck, HavenMetricCheck>();
+builder.Services.AddSingleton<ITriggerCheck, HavenContainerCheck>();
+builder.Services.AddSingleton<ITriggerCheck, LogWatchCheck>();
+builder.Services.AddSingleton<ITriggerCheck, GitRemoteCheck>();
+builder.Services.AddSingleton<ITriggerCheck, HttpCheck>();
+builder.Services.AddSingleton<ITriggerCheck>(new ScriptCheck(triggerScriptsFolder));
+builder.Services.AddSingleton<ITriggerCheck, ScheduleCheck>();
+builder.Services.AddSingleton<TriggerService>();
+builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<TriggerService>());
 
 builder.Services.AddSingleton(serviceProvider => new ConversationCompactor(
     serviceProvider.GetRequiredService<LmStudioClient>(),
@@ -714,19 +742,88 @@ app.MapPost("/tools/{toolName}", async (string toolName, JsonElement arguments, 
     }
 });
 
-app.MapGet("/heartbeat", (HeartbeatService heartbeatService) => heartbeatService.GetStatus());
+app.MapGet("/heartbeat", (TriggerService triggerService) => triggerService.GetHeartbeatStatus());
 app.MapGet("/heartbeat/ticks", (int? limit, HeartbeatStore heartbeatStore) => heartbeatStore.ListTicks(Math.Clamp(limit ?? 20, 1, 100)));
-app.MapPost("/heartbeat/run", async (HeartbeatService heartbeatService) =>
+// The home page's button: every trigger checked now. Anything that fires wakes her as usual (on haven right away if it's up).
+app.MapPost("/heartbeat/run", async (TriggerService triggerService) =>
 {
-    // Not tied to the request: closing the page shouldn't cut her tick short.
-    var (outcome, tick) = await heartbeatService.RunNowAsync(CancellationToken.None);
-    return outcome switch
-    {
-        ManualTickOutcome.Ran => Results.Ok(tick),
-        ManualTickOutcome.ModelUnavailable => Results.Problem("The model isn't online, so she can't wake up right now.", statusCode: StatusCodes.Status503ServiceUnavailable),
-        _ => Results.Conflict("She's busy: a chat or another tick is running."),
-    };
+    var reports = await triggerService.CheckAllNowAsync(CancellationToken.None);
+    return Results.Ok(new { Checked = reports.Count, Fired = reports.Count(report => report.Fired), Reports = reports });
 });
+
+// ---------- triggers ----------
+
+var scriptNamePattern = new System.Text.RegularExpressions.Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$");
+
+app.MapGet("/triggers", (TriggerStore store) => store.List());
+app.MapGet("/triggers/kinds", (TriggerService triggerService) => triggerService.Checks
+    .Select(triggerCheck => new { triggerCheck.Kind, triggerCheck.Title, triggerCheck.Description, triggerCheck.Fields, triggerCheck.DefaultIntervalMinutes })
+    .OrderBy(kindInfo => kindInfo.Title));
+app.MapGet("/triggers/engines", (TriggerService triggerService) => triggerService.GetEngineStatus());
+app.MapGet("/triggers/runs", (int? limit, long? triggerId, bool? fired, TriggerStore store) => store.ListRuns(Math.Clamp(limit ?? 50, 1, 500), triggerId, fired ?? false));
+
+string? ValidateTrigger(TriggerInput input, TriggerService triggerService)
+{
+    if (string.IsNullOrWhiteSpace(input.Name))
+    {
+        return "Give the trigger a name.";
+    }
+
+    if (!triggerService.IsKnownKind(input.Kind))
+    {
+        return $"Unknown kind \"{input.Kind}\".";
+    }
+
+    return TriggerActions.All.Contains(input.Action) ? null : "Action must be wake, card or log.";
+}
+
+app.MapPost("/triggers", (TriggerInput input, TriggerStore store, TriggerService triggerService) =>
+    ValidateTrigger(input, triggerService) is { } problem ? Results.BadRequest(problem) : Results.Ok(new { Id = store.Create(input) }));
+app.MapPut("/triggers/{triggerId:long}", (long triggerId, TriggerInput input, TriggerStore store, TriggerService triggerService) =>
+    ValidateTrigger(input, triggerService) is { } problem ? Results.BadRequest(problem) : store.Update(triggerId, input) ? Results.Ok() : Results.NotFound());
+app.MapDelete("/triggers/{triggerId:long}", (long triggerId, TriggerStore store) => store.Delete(triggerId) ? Results.Ok() : Results.NotFound());
+// Not tied to the request: closing the page shouldn't cut a check short.
+app.MapPost("/triggers/{triggerId:long}/check", async (long triggerId, TriggerService triggerService) =>
+    await triggerService.CheckNowAsync(triggerId, CancellationToken.None) is { } report ? Results.Ok(report) : Results.NotFound());
+app.MapPost("/triggers/{triggerId:long}/wake", (long triggerId, TriggerService triggerService) => triggerService.WakeNow(triggerId) ? Results.Ok() : Results.NotFound());
+
+// Scripts for "script" triggers live in Data/triggers. Only plain file names: nothing outside that folder can be read or written.
+app.MapGet("/triggers/scripts", () => Directory.CreateDirectory(triggerScriptsFolder)
+    .GetFiles()
+    .Where(file => !file.Name.StartsWith('.'))
+    .OrderBy(file => file.Name)
+    .Select(file => new { file.Name, Size = file.Length, Modified = file.LastWriteTime }));
+app.MapGet("/triggers/scripts/{fileName}", (string fileName) =>
+{
+    var scriptPath = Path.Combine(triggerScriptsFolder, fileName);
+    return !scriptNamePattern.IsMatch(fileName) ? Results.BadRequest("Only a plain file name.") : File.Exists(scriptPath) ? Results.Text(File.ReadAllText(scriptPath), "text/plain; charset=utf-8") : Results.NotFound();
+});
+app.MapPut("/triggers/scripts/{fileName}", async (string fileName, HttpRequest request) =>
+{
+    if (!scriptNamePattern.IsMatch(fileName))
+    {
+        return Results.BadRequest("Only a plain file name: letters, digits, dots, dashes and underscores.");
+    }
+
+    using var bodyReader = new StreamReader(request.Body);
+    // Scripts run with bash on Linux: Windows line endings would break them.
+    var scriptText = (await bodyReader.ReadToEndAsync()).Replace("\r\n", "\n");
+    Directory.CreateDirectory(triggerScriptsFolder);
+    await File.WriteAllTextAsync(Path.Combine(triggerScriptsFolder, fileName), scriptText, new System.Text.UTF8Encoding(false));
+    return Results.Ok();
+});
+app.MapDelete("/triggers/scripts/{fileName}", (string fileName) =>
+{
+    var scriptPath = Path.Combine(triggerScriptsFolder, fileName);
+    if (!scriptNamePattern.IsMatch(fileName) || !File.Exists(scriptPath))
+    {
+        return Results.NotFound();
+    }
+
+    File.Delete(scriptPath);
+    return Results.Ok();
+});
+
 
 app.MapGet("/journal", (int? limit, int? offset, HeartbeatStore heartbeatStore) =>
     Results.Ok(new { Total = heartbeatStore.CountJournal(), Entries = heartbeatStore.ListJournal(Math.Clamp(limit ?? 10, 1, 50), Math.Max(0, offset ?? 0)) }));
@@ -743,6 +840,62 @@ app.MapPost("/approvals/{requestId}", (string requestId, ApprovalAnswer approval
     return approvalService.Resolve(requestId, decision) ? Results.Ok() : Results.NotFound("That request isn't waiting anymore (answered, timed out, or the reply was stopped).");
 });
 app.MapGet("/approvals/rules", (ApprovalService approvalService) => approvalService.ListRules());
+// Cards from work without a chat stream of its own (Closure B's jobs, trigger wakes). The chat page and ShapBot poll this.
+app.MapGet("/approvals/pending", (ApprovalService approvalService) => approvalService.ListPending());
+
+// ---------- Closure B's jobs ----------
+
+app.MapGet("/jobs", (int? limit, Rhodes.Core.Agents.JobStore jobStore) => jobStore.List(Math.Clamp(limit ?? 30, 1, 200)));
+app.MapGet("/jobs/{jobId:long}", (long jobId, Rhodes.Core.Agents.JobStore jobStore) =>
+    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId) }) : Results.NotFound());
+app.MapPost("/jobs/{jobId:long}/cancel", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Cancel(jobId) ? Results.Ok() : Results.Conflict("That job isn't waiting or running."));
+app.MapGet("/jobs/status", (Rhodes.Core.Agents.JobService jobService, Rhodes.Core.Engines.HelperEngine helperEngine) =>
+    Results.Ok(new { Haven = helperEngine.Status, LaptopBusyWith = helperEngine.LaptopBusyWith, WaitingFor = jobService.DescribeWait(), Name = Rhodes.Core.Agents.ClosureBPersona.ReadName() }));
+
+// What the chat page and ShapBot poll for: cards waiting for an answer, and jobs that finished recently (for a notice).
+app.MapGet("/background", (int? finishedWithinMinutes, ApprovalService approvalService, Rhodes.Core.Agents.JobStore jobStore) =>
+{
+    var since = DateTimeOffset.Now - TimeSpan.FromMinutes(Math.Clamp(finishedWithinMinutes ?? 10, 1, 1440));
+    var finishedJobs = jobStore.List(20)
+        .Where(job => job.FinishedAt is { } finishedAt && finishedAt >= since)
+        .Select(job => new { job.Id, job.Title, job.Kind, job.Status, job.Outcome, job.FinishedAt });
+    return Results.Ok(new { Approvals = approvalService.ListPending(), FinishedJobs = finishedJobs });
+});
+
+// The two characters, editable from the page: Closure A's persona.md and Closure B's closure-b.md. Both are read fresh
+// on every request, so a save applies to the next reply or job without a restart.
+string? ResolvePersonaFile(string which) => which switch
+{
+    "a" => personaPath,
+    "b" => Rhodes.Core.Agents.ClosureBPersona.FilePath,
+    "code-style" => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(personaPath))!, Rhodes.Core.Chat.SystemPrompt.CodeStyleFileName),
+    _ => null,
+};
+app.MapGet("/personas/{which}", (string which) =>
+    ResolvePersonaFile(which) is { } filePath ? Results.Text(File.Exists(filePath) ? File.ReadAllText(filePath) : "", "text/plain; charset=utf-8") : Results.NotFound());
+app.MapPut("/personas/{which}", async (string which, HttpRequest request) =>
+{
+    if (ResolvePersonaFile(which) is not { } filePath)
+    {
+        return Results.NotFound();
+    }
+
+    using var bodyReader = new StreamReader(request.Body);
+    var fileText = await bodyReader.ReadToEndAsync();
+    if (string.IsNullOrWhiteSpace(fileText))
+    {
+        return Results.BadRequest("That would leave the file empty.");
+    }
+
+    // The old version is kept next to it, so a bad edit is one rename away from undone.
+    if (File.Exists(filePath))
+    {
+        File.Copy(filePath, filePath + ".previous", overwrite: true);
+    }
+
+    await File.WriteAllTextAsync(filePath, fileText.Replace("\r\n", "\n"), new System.Text.UTF8Encoding(false));
+    return Results.Ok();
+});
 app.MapDelete("/approvals/rules/{ruleId:long}", (long ruleId, ApprovalService approvalService) => approvalService.DeleteRule(ruleId) ? Results.Ok() : Results.NotFound());
 
 app.MapGet("/brief", (HeartbeatStore heartbeatStore) => heartbeatStore.ListActiveBriefCards());

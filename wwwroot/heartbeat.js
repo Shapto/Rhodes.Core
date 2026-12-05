@@ -1,4 +1,4 @@
-// Rhodes home page: the heartbeat's away log, her journal, and the heartbeat row in MODULES.
+// Rhodes home page: the away log of her wakes, her journal, and the triggers row in MODULES.
 // Needs rhodes-common.js loaded first (uses addElement, readErrorText, showDialog, showNotice, formatAge, formatWhen).
 'use strict';
 
@@ -22,8 +22,7 @@ let wakeInProgress = false;
 
 function describeHeartbeatModule(heartbeatStatus) {
     if (!heartbeatStatus.enabled) return 'off';
-    if (heartbeatStatus.running) return 'awake now';
-    return heartbeatStatus.waitingFor ? 'waiting' : 'due';
+    return heartbeatStatus.running ? 'awake now' : 'watching';
 }
 
 function showHeartbeatStatus(heartbeatStatus) {
@@ -31,8 +30,8 @@ function showHeartbeatStatus(heartbeatStatus) {
     moduleElement.textContent = describeHeartbeatModule(heartbeatStatus);
     moduleElement.title = heartbeatStatus.waitingFor || '';
 
-    const lastTickText = heartbeatStatus.lastTickAt ? 'last ' + formatAge(heartbeatStatus.lastTickAt) : 'no ticks yet';
-    const nextText = !heartbeatStatus.enabled ? 'heartbeat off' : heartbeatStatus.running ? 'she is awake right now' : heartbeatStatus.waitingFor ? 'next: ' + heartbeatStatus.waitingFor : 'next: within a minute';
+    const lastTickText = heartbeatStatus.lastTickAt ? 'last woke ' + formatAge(heartbeatStatus.lastTickAt) : 'not woken yet';
+    const nextText = !heartbeatStatus.enabled ? 'triggers off' : heartbeatStatus.running ? 'she is awake right now' : heartbeatStatus.waitingFor || '';
     document.getElementById('heartbeatNote').textContent = lastTickText + ' · ' + nextText + (heartbeatStatus.allowWeb ? ' · web on' : ' · offline');
     if (!wakeInProgress) wakeButton.disabled = heartbeatStatus.running;
 }
@@ -117,7 +116,7 @@ function createQuietRow(quietTicks) {
     const oldestTick = quietTicks[quietTicks.length - 1];
     const whenText = quietTicks.length === 1 ? formatWhen(newestTick.startedAt) + ' · ' + formatAge(newestTick.startedAt) : formatWhen(oldestTick.startedAt) + ' – ' + formatWhen(newestTick.startedAt);
     addElement(topLine, 'span', null, whenText);
-    addElement(rowElement, 'p', 'away-note', quietTicks.length === 1 ? newestTick.note : quietTicks.length + ' quiet ticks: nothing worth doing.');
+    addElement(rowElement, 'p', 'away-note', quietTicks.length === 1 ? newestTick.note : quietTicks.length + ' wakes that ended quietly: it had already gone away.');
     return rowElement;
 }
 
@@ -137,28 +136,27 @@ async function loadAwayLog() {
     for (const tickGroup of groupTicks(ticks)) {
         logFragment.appendChild(tickGroup.quiet ? createQuietRow(tickGroup.ticks) : createTickRow(tickGroup.ticks[0]));
     }
-    if (ticks.length === 0) addElement(logFragment, 'span', 'readout-empty', "nothing yet · she wakes on her own once you've been away a while, or press WAKE HER NOW");
+    if (ticks.length === 0) addElement(logFragment, 'span', 'readout-empty', 'nothing yet · she wakes when one of your triggers fires (see TRIGGERS)');
     awayListElement.replaceChildren(logFragment);
 }
 
 async function wakeHerNow() {
     wakeInProgress = true;
     wakeButton.disabled = true;
-    wakeButton.textContent = 'AWAKE…';
+    wakeButton.textContent = 'CHECKING…';
     const wakeMeta = document.getElementById('wakeMeta');
-    wakeMeta.textContent = 'she has a look around · usually under a minute';
-    setTimeout(refreshHeartbeat, 300);
+    wakeMeta.textContent = 'every trigger checks now · anything that fires wakes her';
     try {
         const response = await fetch('/heartbeat/run', { method: 'POST' });
         if (!response.ok) throw new Error(await readErrorText(response));
-        const tick = await response.json();
-        wakeMeta.textContent = 'done in ' + tick.seconds.toFixed(0) + ' s';
+        const result = await response.json();
+        wakeMeta.textContent = 'checked ' + result.checked + ' · ' + (result.fired === 0 ? 'nothing fired' : result.fired + ' fired');
     } catch (wakeError) {
         wakeMeta.textContent = '';
-        await showNotice("COULDN'T WAKE HER", wakeError.message);
+        await showNotice("COULDN'T CHECK", wakeError.message);
     } finally {
         wakeInProgress = false;
-        wakeButton.textContent = 'WAKE HER NOW';
+        wakeButton.textContent = 'CHECK TRIGGERS NOW';
         lastSeenTickAt = undefined;
         refreshHeartbeat();
     }

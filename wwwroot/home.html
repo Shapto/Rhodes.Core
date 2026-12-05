@@ -28,6 +28,8 @@
                 <a href="chat.html">CHAT</a>
                 <a href="scratch.html">SCRATCH</a>
                 <a href="files.html">FILES</a>
+                <a href="triggers.html">TRIGGERS</a>
+                <a href="agents.html">CLOSURE B</a>
             </nav>
             <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
         </header>
@@ -68,7 +70,7 @@
                     </div>
                     <div class="away-list" id="awayList" aria-live="polite"><span class="readout-empty">loading…</span></div>
                     <div class="away-actions">
-                        <button type="button" class="turn-action" id="wakeButton" title="Run a heartbeat tick now, without waiting for the quiet time">WAKE HER NOW</button>
+                        <button type="button" class="turn-action" id="wakeButton" title="Run every trigger's check now; anything that fires wakes her">CHECK TRIGGERS NOW</button>
                         <span class="mono bench-meta" id="wakeMeta"></span>
                     </div>
                 </section>
@@ -221,7 +223,7 @@
                         <dd id="moduleModel">—</dd>
                         <dt>speed</dt>
                         <dd id="moduleSpeed">—</dd>
-                        <dt>heartbeat</dt>
+                        <dt>triggers</dt>
                         <dd id="moduleHeartbeat">—</dd>
                     </dl>
                 </section>

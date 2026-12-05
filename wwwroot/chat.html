@@ -8,6 +8,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="rhodes.css">
     <link rel="stylesheet" href="questions.css">
+    <link rel="stylesheet" href="background.css">
 </head>
 <body>
     <div class="page" id="page">
@@ -32,6 +33,8 @@
                     <a href="chat.html" aria-current="page">CHAT</a>
                     <a href="scratch.html">SCRATCH</a>
                     <a href="files.html">FILES</a>
+                    <a href="triggers.html">TRIGGERS</a>
+                    <a href="agents.html">CLOSURE B</a>
                 </nav>
                 <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
                 <button type="button" class="drawer-toggle" id="readoutsToggle" aria-label="Show readouts">▤</button>
@@ -39,6 +42,7 @@
 
             <section class="conversation cut" id="conversationSection" aria-label="Conversation">
                 <div id="messages"></div>
+                <div class="background-area" id="backgroundArea" aria-live="polite"></div>
                 <form id="messageForm">
                     <button type="button" class="jump-button" id="jumpButton" hidden>↓ LATEST</button>
                     <div class="model-banner" id="modelBanner" role="alert" hidden></div>
@@ -156,5 +160,6 @@
     <script src="rhodes-common.js"></script>
     <script src="questions.js"></script>
     <script src="rhodes.js"></script>
+    <script src="background.js"></script>
 </body>
 </html>

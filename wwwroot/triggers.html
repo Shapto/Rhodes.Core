@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Triggers · Rhodes</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="rhodes.css">
+    <link rel="stylesheet" href="home.css">
+    <link rel="stylesheet" href="triggers.css">
+</head>
+<body>
+    <div class="home">
+        <header class="home-header">
+            <div class="identity">
+                <div class="portrait cut-small label triggers-portrait" role="img" aria-label="Triggers">T</div>
+                <div class="identity-text">
+                    <span class="identity-name label">TRIGGERS</span>
+                    <span class="identity-line">what wakes her, and what she does about it</span>
+                </div>
+            </div>
+            <nav class="page-switch label" aria-label="Pages">
+                <a href="home.html">HOME</a>
+                <a href="chat.html">CHAT</a>
+                <a href="scratch.html">SCRATCH</a>
+                <a href="files.html">FILES</a>
+                <a href="triggers.html" aria-current="page">TRIGGERS</a>
+                <a href="agents.html">CLOSURE B</a>
+            </nav>
+            <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
+        </header>
+
+        <div class="home-grid">
+            <div class="home-main">
+                <section class="panel accent cut" aria-labelledby="listHeading">
+                    <div class="panel-heading label">
+                        <span id="listHeading">TRIGGERS</span>
+                        <span class="panel-heading-note mono" id="listNote">loading…</span>
+                    </div>
+                    <div class="trigger-toolbar">
+                        <button type="button" class="send cut-small label" id="newTriggerButton">NEW TRIGGER</button>
+                        <button type="button" class="turn-action" id="checkAllButton">CHECK ALL NOW</button>
+                    </div>
+                    <div class="trigger-list" id="triggerList" role="list"><span class="readout-empty">loading…</span></div>
+                </section>
+
+                <section class="panel cut" id="editorPanel" aria-labelledby="editorHeading" hidden>
+                    <div class="panel-heading label">
+                        <span id="editorHeading">NEW TRIGGER</span>
+                        <span class="panel-heading-note mono" id="editorNote"></span>
+                    </div>
+                    <div class="trigger-form">
+                        <label class="trigger-field">
+                            <span class="setting-key mono">NAME</span>
+                            <input type="text" class="memory-search" id="nameInput" maxlength="80" placeholder="e.g. haven disk space">
+                        </label>
+                        <label class="trigger-field">
+                            <span class="setting-key mono">KIND</span>
+                            <select class="memory-sort" id="kindSelect"></select>
+                            <span class="trigger-help" id="kindDescription"></span>
+                        </label>
+                        <div class="trigger-settings" id="settingsFields"></div>
+                        <div class="trigger-row">
+                            <label class="trigger-field">
+                                <span class="setting-key mono">CHECK EVERY (MIN)</span>
+                                <input type="number" class="memory-search" id="intervalInput" min="1" max="10080" step="1">
+                            </label>
+                            <label class="trigger-check">
+                                <input type="checkbox" id="onWakeInput">
+                                <span class="mono">also check right after the laptop wakes</span>
+                            </label>
+                        </div>
+                        <label class="trigger-field">
+                            <span class="setting-key mono">WHEN IT FIRES</span>
+                            <select class="memory-sort" id="actionSelect">
+                                <option value="wake">wake Closure (on haven when it's up)</option>
+                                <option value="card">put a card in the brief (no model)</option>
+                                <option value="log">only log it here</option>
+                            </select>
+                        </label>
+                        <label class="trigger-field" id="promptField">
+                            <span class="setting-key mono">WHAT SHE SHOULD DO</span>
+                            <textarea class="trigger-prompt" id="promptInput" rows="4" placeholder="e.g. Read the container's log and find out why it stopped. Quote the error lines."></textarea>
+                            <span class="trigger-help">She always gets what the check found. Say what to look into and what you want back.</span>
+                        </label>
+                        <label class="trigger-check">
+                            <input type="checkbox" id="enabledInput" checked>
+                            <span class="mono">enabled</span>
+                        </label>
+                        <div class="trigger-toolbar">
+                            <button type="button" class="send cut-small label" id="saveButton">SAVE</button>
+                            <button type="button" class="turn-action" id="checkButton" title="Run the check now and act on it as usual">CHECK NOW</button>
+                            <button type="button" class="turn-action" id="wakeButton" title="Wake her with the last finding, to try the prompt out">WAKE NOW</button>
+                            <button type="button" class="turn-action" id="closeButton">CLOSE</button>
+                            <button type="button" class="turn-action danger" id="deleteButton">DELETE</button>
+                        </div>
+                        <p class="bench-note mono" id="editorMessage" hidden></p>
+                    </div>
+                </section>
+            </div>
+
+            <div class="home-side">
+                <section class="panel cut" aria-labelledby="enginesHeading">
+                    <div class="panel-heading label">
+                        <span id="enginesHeading">WHO WAKES</span>
+                    </div>
+                    <dl class="engine-status mono" id="engineStatus"><dt>…</dt><dd></dd></dl>
+                    <p class="trigger-help">Closure B on haven takes wakes right away, next to your chats with A. When haven's engine is down, wakes wait for the laptop to be quiet.</p>
+                </section>
+
+                <section class="panel cut" aria-labelledby="firedHeading">
+                    <div class="panel-heading label">
+                        <span id="firedHeading">RECENTLY FIRED</span>
+                    </div>
+                    <div class="fired-list" id="firedList"><span class="readout-empty">loading…</span></div>
+                </section>
+
+                <section class="panel cut" aria-labelledby="scriptsHeading">
+                    <div class="panel-heading label">
+                        <span id="scriptsHeading">SCRIPTS</span>
+                        <span class="panel-heading-note mono">Data/triggers</span>
+                    </div>
+                    <div class="trigger-toolbar">
+                        <input type="text" class="memory-search" id="newScriptInput" placeholder="new-check.sh" aria-label="New script name">
+                        <button type="button" class="turn-action" id="newScriptButton">NEW</button>
+                    </div>
+                    <div class="script-list" id="scriptList"></div>
+                    <div class="script-editor" id="scriptEditor" hidden>
+                        <div class="setting-key mono" id="scriptName"></div>
+                        <textarea class="script-text mono" id="scriptText" spellcheck="false"></textarea>
+                        <div class="trigger-toolbar">
+                            <button type="button" class="send cut-small label" id="scriptSaveButton">SAVE</button>
+                            <button type="button" class="turn-action" id="scriptCloseButton">CLOSE</button>
+                            <button type="button" class="turn-action danger" id="scriptDeleteButton">DELETE</button>
+                        </div>
+                    </div>
+                    <p class="trigger-help">A "script" trigger runs one of these and reads the last line it prints: <code>{"fire": true, "text": "…"}</code>. README.md in the folder has the details.</p>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <script src="rhodes-common.js"></script>
+    <script src="triggers.js"></script>
+</body>
+</html>

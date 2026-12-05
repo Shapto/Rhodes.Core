@@ -15,6 +15,18 @@ public sealed record ApprovalRequest(string Category, string Title, string Detai
 public sealed record ApprovalRule(long Id, string Category, string Key, DateTimeOffset CreatedAt);
 
 /// <summary>
+/// A card asked for by work that has no chat page of its own (Closure B's jobs, trigger wakes). The chat page and ShapBot
+/// poll GET /approvals/pending and show these with the same buttons; the answer goes to POST /approvals/{id} as usual.
+/// </summary>
+public sealed record PendingApproval(string Id, string Category, string Title, string Detail, string AlwaysLabel, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt);
+
+/// <summary>
+/// Extra "always allow" rules that only last for one job, given when Shapto approves the job itself (a /goal: writes in its
+/// folder and its check command). They never get saved, and they only apply inside that job's own async flow.
+/// </summary>
+public sealed record ApprovalScope(string Label, IReadOnlyList<string> WriteKeys, IReadOnlyList<string> CommandPrefixes);
+
+/// <summary>
 /// The page's answer to an approval card: "once", "always" or "deny".
 /// </summary>
 public sealed record ApprovalAnswer(string Decision);
@@ -56,6 +68,8 @@ public interface IApprovalRequired
 /// <summary>
 /// Asks Shapto before a tool writes a file, runs a command or goes on the web. The question goes to the open chat page
 /// as an approval card; the tool call waits until they answer, or until 10 minutes pass (then she's told he's away, not that he said no).
+/// Work without a page of its own (Closure B, trigger wakes) puts its card in the pending list instead, which the chat page and
+/// ShapBot show. The user approves; agents never approve each other.
 /// "Always allow" rules are kept in rhodes.db and can be removed on the dashboard.
 /// </summary>
 public sealed class ApprovalService : IDisposable
@@ -65,6 +79,22 @@ public sealed class ApprovalService : IDisposable
     private readonly SqliteConnection connection;
     private readonly object databaseLock = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ApprovalDecision>> pendingRequests = new();
+    private readonly ConcurrentDictionary<string, PendingApproval> routedCards = new();
+    private static readonly AsyncLocal<ApprovalScope?> currentScope = new();
+
+    /// <summary>
+    /// The job-only allowances of the job running in this async flow, or null. Set by the job runner for a /goal.
+    /// </summary>
+    public static ApprovalScope? CurrentScope
+    {
+        get => currentScope.Value;
+        set => currentScope.Value = value;
+    }
+
+    /// <summary>
+    /// Cards waiting for an answer that no chat stream is showing, oldest first.
+    /// </summary>
+    public IReadOnlyList<PendingApproval> ListPending() => routedCards.Values.OrderBy(card => card.CreatedAt).ToList();
     private readonly ILogger<ApprovalService> logger;
 
     public ApprovalService(string databasePath, ILogger<ApprovalService> logger)
@@ -91,7 +121,8 @@ public sealed class ApprovalService : IDisposable
     }
 
     /// <summary>
-    /// Asks, unless an "always allow" rule already covers it. With no page to ask on (a heartbeat tick), the answer is Unavailable.
+    /// Asks, unless an "always allow" rule (or the running job's own scope) already covers it. With no page to ask on
+    /// (Closure B, a trigger wake), the card goes to the pending list and the call waits there the same 10 minutes.
     /// </summary>
     public async Task<ApprovalDecision> RequestAsync(ApprovalRequest request, Func<ChatEvent, Task>? emitEvent, CancellationToken cancellationToken)
     {
@@ -100,25 +131,30 @@ public sealed class ApprovalService : IDisposable
             return ApprovalDecision.AllowOnce;
         }
 
-        if (emitEvent is null)
-        {
-            return ApprovalDecision.Unavailable;
-        }
-
         var requestId = Guid.NewGuid().ToString("N")[..12];
         var answer = new TaskCompletionSource<ApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
         pendingRequests[requestId] = answer;
         try
         {
-            await emitEvent(new ChatEvent("approval", JsonSerializer.Serialize(new
+            if (emitEvent is null)
             {
-                id = requestId,
-                category = request.Category,
-                title = request.Title,
-                detail = request.Detail,
-                alwaysLabel = request.AlwaysLabel,
-            })));
-            await emitEvent(new ChatEvent("status", "waiting for your approval…"));
+                // No page of its own: the card waits in the pending list for the chat page or ShapBot to show it.
+                var now = DateTimeOffset.Now;
+                routedCards[requestId] = new PendingApproval(requestId, request.Category, request.Title, request.Detail, request.AlwaysLabel, now, now + AnswerTimeout);
+                logger.LogInformation("Approval {Category} \"{Title}\" is waiting in the pending list", request.Category, request.Title);
+            }
+            else
+            {
+                await emitEvent(new ChatEvent("approval", JsonSerializer.Serialize(new
+                {
+                    id = requestId,
+                    category = request.Category,
+                    title = request.Title,
+                    detail = request.Detail,
+                    alwaysLabel = request.AlwaysLabel,
+                })));
+                await emitEvent(new ChatEvent("status", "waiting for your approval…"));
+            }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(AnswerTimeout);
@@ -128,7 +164,11 @@ public sealed class ApprovalService : IDisposable
 
             if (decision == ApprovalDecision.TimedOut)
             {
-                await emitEvent(new ChatEvent("approval-timeout", requestId));
+                if (emitEvent is not null)
+                {
+                    await emitEvent(new ChatEvent("approval-timeout", requestId));
+                }
+
                 logger.LogWarning("Approval {Category} \"{Title}\": nobody answered within {Minutes} minutes; telling her Shapto is away", request.Category, request.Title, AnswerTimeout.TotalMinutes);
                 return decision;
             }
@@ -144,6 +184,7 @@ public sealed class ApprovalService : IDisposable
         finally
         {
             pendingRequests.TryRemove(requestId, out _);
+            routedCards.TryRemove(requestId, out _);
         }
     }
 
@@ -189,6 +230,11 @@ public sealed class ApprovalService : IDisposable
     public bool IsAlwaysAllowed(ApprovalRequest request)
     {
         var requestKey = request.AlwaysKey;
+        if (CurrentScope is { } jobScope && IsInScope(jobScope, request))
+        {
+            return true;
+        }
+
         return ListRules().Any(rule => rule.Category == request.Category && request.Category switch
         {
             ApprovalCategories.Web => requestKey.Equals(rule.Key, StringComparison.OrdinalIgnoreCase) || requestKey.EndsWith("." + rule.Key, StringComparison.OrdinalIgnoreCase),
@@ -232,6 +278,37 @@ public sealed class ApprovalService : IDisposable
                 ("$key", key),
                 ("$now", DateTimeOffset.Now.ToUnixTimeMilliseconds()));
         }
+    }
+
+    /// <summary>
+    /// A job's own allowances: writes in its folders, and commands starting with one of its prefixes. Nothing else.
+    /// </summary>
+    private static bool IsInScope(ApprovalScope jobScope, ApprovalRequest request)
+    {
+        return request.Category switch
+        {
+            ApprovalCategories.Write => jobScope.WriteKeys.Any(writeKey => (request.AlwaysKey + "/").StartsWith(writeKey.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)),
+            ApprovalCategories.Command => IsPlainCommand(request.Detail.Split('\n')[0]) && IsInScopeFolder(jobScope, request.Detail) && jobScope.CommandPrefixes.Any(commandPrefix => NormalizeCommand(request.Detail.Split('\n')[0]).StartsWith(NormalizeCommand(commandPrefix), StringComparison.OrdinalIgnoreCase)),
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// run_command's card says where it runs on its second line ("in workspace/Gungnir/Source"); it must be inside the job's folders.
+    /// </summary>
+    private static bool IsInScopeFolder(ApprovalScope jobScope, string detail)
+    {
+        var detailLines = detail.Split('\n');
+        var folderLine = detailLines.Length > 1 ? detailLines[1].Trim() : "";
+        return folderLine.StartsWith("in ", StringComparison.Ordinal) && jobScope.WriteKeys.Any(writeKey => (folderLine[3..] + "/").StartsWith(writeKey.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// A single command with no chaining, redirection or substitution, so "dotnet build && rm …" never rides on "dotnet build".
+    /// </summary>
+    private static bool IsPlainCommand(string commandLine)
+    {
+        return commandLine.IndexOfAny([';', '&', '|', '`', '>', '<', '\n']) < 0 && !commandLine.Contains("$(", StringComparison.Ordinal);
     }
 
     private static string NormalizeCommand(string commandText)

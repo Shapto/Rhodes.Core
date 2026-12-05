@@ -83,8 +83,9 @@ public sealed partial class ChatLoop
         "If something is wrong, reply with only the corrected full answer, written to Shapto as your answer, without mentioning this check.";
 
 
-    public ChatLoop(LmStudioClient lmStudioClient, MemoryRanker memoryRanker, ConversationStore conversationStore, UploadStore uploadStore, DocumentStore documentStore, HeartbeatStore heartbeatStore, ApprovalService approvalService, IEnumerable<ICoreTool> tools, string personaPath, int maximumThinkingCharacters, ModelManager modelManager, ReviewDefaults reviewDefaults, ILogger<ChatLoop> logger)
+    public ChatLoop(LmStudioClient lmStudioClient, MemoryRanker memoryRanker, ConversationStore conversationStore, UploadStore uploadStore, DocumentStore documentStore, HeartbeatStore heartbeatStore, ApprovalService approvalService, IEnumerable<ICoreTool> tools, string personaPath, int maximumThinkingCharacters, ModelManager modelManager, ReviewDefaults reviewDefaults, ILogger<ChatLoop> logger, Agents.JobStore? jobStore = null)
     {
+        this.jobStore = jobStore;
         this.modelManager = modelManager;
         this.reviewDefaults = reviewDefaults;
         this.heartbeatStore = heartbeatStore;
@@ -107,6 +108,10 @@ public sealed partial class ChatLoop
     /// (then requests carry only the text note about the image).
     /// </summary>
     private readonly ReviewDefaults reviewDefaults;
+
+    private readonly Agents.JobStore? jobStore;
+
+    private const int MaximumDeliveredReportCharacters = 6000;
 
     private Func<string, string?>? ImageResolver => visionEnabled ? uploadStore.LoadImageDataUrl : null;
 
@@ -217,7 +222,14 @@ public sealed partial class ChatLoop
                 await EmitAsync(onEvent, new ChatEvent("journal", JsonSerializer.Serialize(unreportedJournalEntries.Select(journalEntry => journalEntry.Text), JsonSerializerOptions.Web)));
             }
 
-            var memoryBlock = BuildJournalBlock(unreportedJournalEntries) + BuildMemoryBlock(injectedMemories) + BuildRequestHints(messageText);
+            // Closure B's finished jobs reach her here, in the next turn of any chat, each once.
+            IReadOnlyList<Agents.Job> finishedJobs = ToolContext.IsTestRun || jobStore is null ? [] : jobStore.ListUndelivered();
+            if (finishedJobs.Count > 0)
+            {
+                await EmitAsync(onEvent, new ChatEvent("jobs", JsonSerializer.Serialize(finishedJobs.Select(finishedJob => new { finishedJob.Id, finishedJob.Title, finishedJob.Status, finishedJob.Outcome }), JsonSerializerOptions.Web)));
+            }
+
+            var memoryBlock = BuildJournalBlock(unreportedJournalEntries) + BuildFinishedJobsBlock(finishedJobs) + BuildMemoryBlock(injectedMemories) + BuildRequestHints(messageText);
             var userContent = BuildUserContent(messageText + attachmentText, clientName, now, conversation.LastUserMessageAt, conversation.CreatedAt, memoryBlock);
             var userMessage = new JsonObject
             {
@@ -585,6 +597,7 @@ public sealed partial class ChatLoop
 
                 conversationStore.SaveNewMessages(conversation, messageCountBeforeTurn);
                 heartbeatStore.MarkJournalReported(unreportedJournalEntries.Select(journalEntry => journalEntry.Id));
+                jobStore?.MarkDelivered(finishedJobs.Select(finishedJob => finishedJob.Id));
                 return new TurnResult(answerText, string.Join("\n\n", reasoningParts), toolSteps, injectedMemories, stopwatch.Elapsed.TotalSeconds, thinkingLevel, statistics);
             }
         }
@@ -1186,6 +1199,30 @@ public sealed partial class ChatLoop
     }
 
     /// <summary>
+    /// Closure B's reports from jobs that finished since her last turn. She checks them before acting on them or telling
+    /// Shapto: they're a coworker's findings, not facts. Empty when there are none.
+    /// </summary>
+    private static string BuildFinishedJobsBlock(IReadOnlyList<Agents.Job> finishedJobs)
+    {
+        if (finishedJobs.Count == 0)
+        {
+            return "";
+        }
+
+        var builder = new StringBuilder();
+        builder.AppendLine("[Finished jobs: Closure B's reports since your last turn. Check what matters before you rely on it or pass it on; tell Shapto briefly if he's waiting on one, otherwise only when it's relevant:]");
+        foreach (var finishedJob in finishedJobs)
+        {
+            builder.AppendLine($"- Job #{finishedJob.Id} \"{finishedJob.Title}\" ({finishedJob.Kind}): {finishedJob.Status}{(finishedJob.Outcome is null ? "" : " · " + finishedJob.Outcome)}");
+            var report = finishedJob.Report ?? "(no report)";
+            builder.AppendLine(report.Length > MaximumDeliveredReportCharacters ? report[..MaximumDeliveredReportCharacters] + $"\n[cut short: check_job {finishedJob.Id} has the rest]" : report);
+        }
+
+        builder.AppendLine();
+        return builder.ToString();
+    }
+
+    /// <summary>
     /// Reminders for requests she tended to answer in words only: naming Little Handy (she did the job herself),
     /// "remember that…" (she said she would without calling save_memory), and corrections to what she remembers.
     /// </summary>
@@ -1194,7 +1231,8 @@ public sealed partial class ChatLoop
         var delegationHint = LittleHandyMentionPattern().IsMatch(messageText) ? "[Shapto is asking for Little Handy: hand this job to him with the little_handy tool, with everything he needs in the task.]\n\n" : "";
         var rememberHint = RememberRequestPattern().IsMatch(messageText) ? "[Shapto is asking you to remember something: save it with the save_memory tool before you reply. Saying you'll remember doesn't store it.]\n\n" : "";
         var correctionHint = MemoryCorrectionPattern().IsMatch(messageText) ? "[Shapto may be correcting something you remember or asking you to forget it. If so, find it with search_memory, then fix it with update_memory or remove it with forget_memory before you reply. Saying you'll keep it in mind doesn't change the memory.]\n\n" : "";
-        return delegationHint + rememberHint + correctionHint;
+        var goalHint = messageText.TrimStart().StartsWith("/goal", StringComparison.OrdinalIgnoreCase) ? "[Shapto started a /goal. Set it up with start_goal: the workspace folder, a check command whose exit code 0 proves it's done (dotnet build, dotnet test, a script in the folder), and an objective with every detail Closure B needs. If the folder or the check isn't clear, ask him first.]\n\n" : "";
+        return delegationHint + rememberHint + correctionHint + goalHint;
     }
 
     /// <summary>

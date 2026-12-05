@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Closure B · Rhodes</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="rhodes.css">
+    <link rel="stylesheet" href="home.css">
+    <link rel="stylesheet" href="triggers.css">
+    <link rel="stylesheet" href="agents.css">
+</head>
+<body>
+    <div class="home">
+        <header class="home-header">
+            <div class="identity">
+                <div class="portrait cut-small label agents-portrait" role="img" aria-label="Closure B">B</div>
+                <div class="identity-text">
+                    <span class="identity-name label" id="workerName">CLOSURE B</span>
+                    <span class="identity-line">background jobs and goals on haven, and both characters</span>
+                </div>
+            </div>
+            <nav class="page-switch label" aria-label="Pages">
+                <a href="home.html">HOME</a>
+                <a href="chat.html">CHAT</a>
+                <a href="scratch.html">SCRATCH</a>
+                <a href="files.html">FILES</a>
+                <a href="triggers.html">TRIGGERS</a>
+                <a href="agents.html" aria-current="page">CLOSURE B</a>
+            </nav>
+            <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
+        </header>
+
+        <div class="home-grid">
+            <div class="home-main">
+                <section class="panel accent cut" aria-labelledby="jobsHeading">
+                    <div class="panel-heading label">
+                        <span id="jobsHeading">JOBS AND GOALS</span>
+                        <span class="panel-heading-note mono" id="jobsNote">loading…</span>
+                    </div>
+                    <p class="trigger-help">Closure hands these to B with dispatch_job, or start_goal after you type /goal in a chat. B's reports reach her with your next message.</p>
+                    <div class="trigger-list" id="jobList" role="list"><span class="readout-empty">loading…</span></div>
+                </section>
+
+                <section class="panel cut" aria-labelledby="charactersHeading">
+                    <div class="panel-heading label">
+                        <span id="charactersHeading">CHARACTERS</span>
+                        <span class="panel-heading-note mono" id="characterNote"></span>
+                    </div>
+                    <div class="type-tabs" role="tablist" aria-label="Character files">
+                        <button type="button" class="type-tab" role="tab" data-which="b" aria-selected="true">CLOSURE B · closure-b.md</button>
+                        <button type="button" class="type-tab" role="tab" data-which="a" aria-selected="false">CLOSURE A · persona.md</button>
+                        <button type="button" class="type-tab" role="tab" data-which="code-style" aria-selected="false">CODE STYLE · code-style.md</button>
+                    </div>
+                    <p class="trigger-help" id="characterHelp"></p>
+                    <textarea class="script-text character-text mono" id="characterText" spellcheck="false" aria-label="Character file"></textarea>
+                    <div class="trigger-toolbar">
+                        <button type="button" class="send cut-small label" id="characterSaveButton">SAVE</button>
+                        <button type="button" class="turn-action" id="characterReloadButton">RELOAD</button>
+                        <span class="bench-note mono" id="characterMessage"></span>
+                    </div>
+                </section>
+            </div>
+
+            <div class="home-side">
+                <section class="panel cut" aria-labelledby="statusHeading">
+                    <div class="panel-heading label">
+                        <span id="statusHeading">ENGINE</span>
+                    </div>
+                    <dl class="engine-status mono" id="engineStatus"><dt>…</dt><dd></dd></dl>
+                    <p class="trigger-help">When haven's engine is up, B works there next to your chats with A. When it's down, jobs wait for the laptop to be quiet and stop when you start a chat; they carry on from their notes.</p>
+                </section>
+
+                <section class="panel cut" id="detailPanel" aria-labelledby="detailHeading" hidden>
+                    <div class="panel-heading label">
+                        <span id="detailHeading">JOB</span>
+                        <span class="panel-heading-note mono" id="detailNote"></span>
+                    </div>
+                    <div class="job-detail" id="jobDetail"></div>
+                    <div class="trigger-toolbar">
+                        <button type="button" class="turn-action danger" id="cancelJobButton">CANCEL</button>
+                        <button type="button" class="turn-action" id="closeDetailButton">CLOSE</button>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <script src="rhodes-common.js"></script>
+    <script src="agents.js"></script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -160,8 +160,8 @@ namespace Rhodes.Core.Tools
         /// </summary>
         public string DescribeUnreachable(HavenResult result)
         {
-            return $"haven ({Target}) isn't reachable, so it's most likely turned off (it's only on during the day). " +
-                "That's normal: say so and carry on. Don't ask Shapto to turn it on unless they asked for something that needs it.\n" +
+            return $"haven ({Target}) isn't reachable. It normally runs all the time, so this is worth mentioning: it may have " +
+                "crashed, lost power or network, or be rebooting. Say so plainly and carry on without it; don't guess at the cause.\n" +
                 "ssh said: " + result.Output.Trim();
         }
 
@@ -208,7 +208,7 @@ namespace Rhodes.Core.Tools
         public string Description =>
             "Check on haven, Shapto's home server (Ubuntu Server with CasaOS and Docker, a GTX 1060, an SSD at /mnt/SSDStorage " +
             "and a storage pool at /DATA). Returns uptime, load, memory, disk use, GPU, temperatures and the containers. " +
-            "Read-only, needs no approval. haven is usually off at night; if it doesn't answer, it's off.";
+            "Read-only, needs no approval. haven normally runs all the time; if it doesn't answer, something is wrong with it.";
 
         public JsonObject ParametersSchema => new()
         {

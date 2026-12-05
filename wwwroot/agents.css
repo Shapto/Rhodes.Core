@@ -1,0 +1,59 @@
+/* Rhodes Closure B page: jobs, the engine, and the character files. Uses home.css and triggers.css pieces. */
+
+.has-picture-closure .portrait.agents-portrait {
+    background-image: none;
+    color: var(--accent);
+}
+
+.trigger-row-item[data-status="running"] .trigger-dot {
+    color: var(--accent);
+}
+
+.trigger-row-item[data-status="done"] .trigger-dot {
+    color: #a8d8a0;
+}
+
+.trigger-row-item[data-status="queued"] .trigger-dot,
+.trigger-row-item[data-status="stopped"] .trigger-dot {
+    color: var(--warning);
+}
+
+.trigger-row-item[data-status="failed"] .trigger-dot,
+.trigger-row-item[data-status="cancelled"] .trigger-dot {
+    color: var(--danger);
+}
+
+.trigger-row-item.selected {
+    border-color: var(--accent-dim);
+}
+
+.job-row-button {
+    all: unset;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    cursor: pointer;
+}
+
+.job-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.job-detail-block {
+    margin: 0;
+    max-height: 340px;
+    overflow: auto;
+    padding: 8px 10px;
+    background: var(--ground);
+    border: 1px solid var(--line);
+    color: var(--text-body);
+    font: 12px/1.5 'JetBrains Mono', monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.character-text {
+    min-height: 420px;
+}

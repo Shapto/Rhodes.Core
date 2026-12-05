@@ -122,3 +122,13 @@ input[type="range"] {
     font-size: 11px;
     color: var(--text-faint);
 }
+
+/* Six pages no longer fit next to the persona's name in this header: the model chip goes and the page links sit closer. */
+main > header .model-chip {
+    display: none;
+}
+
+main > header .page-switch a {
+    padding: 0 9px;
+    letter-spacing: 0.1em;
+}

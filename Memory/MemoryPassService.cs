@@ -19,21 +19,21 @@ namespace Rhodes.Core.Memory
         private readonly ConversationManager conversationManager;
         private readonly ActivityTracker activityTracker;
         private readonly ModelStatusMonitor modelStatusMonitor;
-        private readonly HeartbeatService heartbeatService;
+        private readonly Rhodes.Core.Triggers.TriggerService triggerService;
         private readonly HeartbeatRunner heartbeatRunner;
         private readonly ChatTitlingService chatTitlingService;
         private readonly ILogger<MemoryPassService> logger;
         private readonly TimeSpan quietTime;
         private readonly bool enabled;
 
-        public MemoryPassService(MemoryExtractor memoryExtractor, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, HeartbeatService heartbeatService, HeartbeatRunner heartbeatRunner, ChatTitlingService chatTitlingService, IConfiguration configuration, ILogger<MemoryPassService> logger)
+        public MemoryPassService(MemoryExtractor memoryExtractor, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, Rhodes.Core.Triggers.TriggerService triggerService, HeartbeatRunner heartbeatRunner, ChatTitlingService chatTitlingService, IConfiguration configuration, ILogger<MemoryPassService> logger)
         {
             this.memoryExtractor = memoryExtractor;
             this.conversationStore = conversationStore;
             this.conversationManager = conversationManager;
             this.activityTracker = activityTracker;
             this.modelStatusMonitor = modelStatusMonitor;
-            this.heartbeatService = heartbeatService;
+            this.triggerService = triggerService;
             this.heartbeatRunner = heartbeatRunner;
             this.chatTitlingService = chatTitlingService;
             this.logger = logger;
@@ -69,7 +69,7 @@ namespace Rhodes.Core.Memory
         private async Task RunOnePassAsync(CancellationToken stoppingToken)
         {
             var isQuiet = DateTimeOffset.Now - activityTracker.LastActivityAt >= quietTime && !activityTracker.IsChatRunning;
-            if (!isQuiet || heartbeatService.GetStatus().Running || chatTitlingService.IsRunning || modelStatusMonitor.Current.State != ModelStates.Online)
+            if (!isQuiet || triggerService.IsLaptopWakeRunning || chatTitlingService.IsRunning || modelStatusMonitor.Current.State != ModelStates.Online)
             {
                 return;
             }

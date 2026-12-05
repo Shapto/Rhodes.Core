@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 
 namespace Rhodes.Core.Engines;
 
@@ -115,6 +115,11 @@ public sealed class EngineCatalog
     public const string EnginesFileName = "engines.ini";
     public const string StrataModelsFileName = "strata-models.ini";
 
+    /// <summary>
+    /// The engines.ini section for Closure B's engine on haven: url, model, context, enabled.
+    /// </summary>
+    public const string HelperSectionName = "helper";
+
     // rhodes.<key> in a model's section sets that sampling value in Closure's requests (the request field it becomes).
     private static readonly Dictionary<string, string> SamplingKeys = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -159,6 +164,12 @@ public sealed class EngineCatalog
 
         foreach (var engineSection in engineSections)
         {
+            // [helper] is Closure B's engine on haven (see HelperEngine), not one the laptop can switch to.
+            if (string.Equals(engineSection.Name, HelperSectionName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             var kind = EngineKinds.Parse(engineSection.Get("type"));
             if (kind is null)
             {
