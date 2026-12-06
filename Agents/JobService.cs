@@ -51,6 +51,7 @@ public sealed partial class JobService : BackgroundService
     private readonly ActivityTracker activityTracker;
     private readonly ModelStatusMonitor modelStatusMonitor;
     private readonly WorkspaceFolder workspaceFolder;
+    private readonly AgentFiles agentFiles;
     private readonly ILogger<JobService> logger;
     private readonly TimeSpan laptopIdleTime;
     private readonly SemaphoreSlim wakeSignal = new(0, 1);
@@ -58,8 +59,9 @@ public sealed partial class JobService : BackgroundService
     private readonly object laptopRunLock = new();
     private CancellationTokenSource? runningLaptopJob;
 
-    public JobService(JobStore jobStore, WorkerRunner workerRunner, HelperEngine helperEngine, IServiceProvider serviceProvider, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, WorkspaceFolder workspaceFolder, IConfiguration configuration, ILogger<JobService> logger)
+    public JobService(JobStore jobStore, WorkerRunner workerRunner, HelperEngine helperEngine, IServiceProvider serviceProvider, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, WorkspaceFolder workspaceFolder, AgentFiles agentFiles, IConfiguration configuration, ILogger<JobService> logger)
     {
+        this.agentFiles = agentFiles;
         this.jobStore = jobStore;
         this.workerRunner = workerRunner;
         this.helperEngine = helperEngine;
@@ -207,6 +209,10 @@ public sealed partial class JobService : BackgroundService
             if (job.Kind == JobKinds.Goal)
             {
                 await RunGoalAsync(job, endpoint, jobCancellation.Token);
+            }
+            else if (job.Kind == JobKinds.Team)
+            {
+                await RunTeamAsync(job, endpoint, jobCancellation.Token);
             }
             else
             {

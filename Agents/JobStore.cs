@@ -13,6 +13,11 @@ public static class JobKinds
     /// A /goal: B works in rounds until a check Rhodes runs passes, never because he says it's done.
     /// </summary>
     public const string Goal = "goal";
+
+    /// <summary>
+    /// A and B work on it together as equals, in rounds, sharing a channel. See TeamJobRunner.
+    /// </summary>
+    public const string Team = "team";
 }
 
 public static class JobStatuses
@@ -58,6 +63,14 @@ public sealed record Job(
     int GoalMaximumMinutes,
     int GoalRounds,
     string? LastCheckOutput);
+
+/// <summary>
+/// A team job's state between rounds. CheckMode is "pass" (exit code 0) or "score" (the last number printed, lower is better).
+/// BaselinePassed: whether the check passed before anyone changed anything (then it guards against breaking things instead
+/// of being the goal). BestCommit is the git commit to roll back to; Branch is where their work goes.
+/// QuietRounds counts rounds in a row with no new findings, no file changes and no better score.
+/// </summary>
+public sealed record TeamJobState(long JobId, string CheckMode, bool? BaselinePassed, double? BestScore, string? BestCommit, string? Branch, int QuietRounds);
 
 /// <summary>
 /// Closure B's jobs, in rhodes.db. A queued job survives a restart; one that was running when the core stopped goes back
@@ -108,6 +121,18 @@ public sealed class JobStore : IDisposable
         );
         """);
         Execute("UPDATE jobs SET status = 'queued' WHERE status = 'running';");
+        // What a team job remembers between rounds (and across a restart): how its check works and the best state so far.
+        Execute("""
+        CREATE TABLE IF NOT EXISTS team_jobs (
+            job_id           INTEGER PRIMARY KEY,
+            check_mode       TEXT NOT NULL DEFAULT 'pass',
+            baseline_passed  INTEGER,
+            best_score       REAL,
+            best_commit      TEXT,
+            branch           TEXT,
+            quiet_rounds     INTEGER NOT NULL DEFAULT 0
+        );
+        """);
         Directory.CreateDirectory(notesFolder);
     }
 
@@ -140,6 +165,48 @@ public sealed class JobStore : IDisposable
                 ("$maximumRounds", goalMaximumRounds),
                 ("$maximumMinutes", goalMaximumMinutes));
             return Convert.ToInt64(command.ExecuteScalar());
+        }
+    }
+
+    public string ChannelPath(long jobId) => Path.Combine(NotesFolder, $"{jobId}-channel.md");
+
+    public void SaveTeamState(TeamJobState teamState)
+    {
+        lock (databaseLock)
+        {
+            Execute("""
+            INSERT OR REPLACE INTO team_jobs (job_id, check_mode, baseline_passed, best_score, best_commit, branch, quiet_rounds)
+            VALUES ($jobId, $checkMode, $baselinePassed, $bestScore, $bestCommit, $branch, $quietRounds);
+            """,
+                ("$jobId", teamState.JobId),
+                ("$checkMode", teamState.CheckMode),
+                ("$baselinePassed", teamState.BaselinePassed is null ? null : teamState.BaselinePassed.Value ? 1 : 0),
+                ("$bestScore", teamState.BestScore),
+                ("$bestCommit", teamState.BestCommit),
+                ("$branch", teamState.Branch),
+                ("$quietRounds", teamState.QuietRounds));
+        }
+    }
+
+    public TeamJobState? GetTeamState(long jobId)
+    {
+        lock (databaseLock)
+        {
+            using var command = CreateCommand("SELECT check_mode, baseline_passed, best_score, best_commit, branch, quiet_rounds FROM team_jobs WHERE job_id = $jobId;", ("$jobId", jobId));
+            using var reader = command.ExecuteReader();
+            if (!reader.Read())
+            {
+                return null;
+            }
+
+            return new TeamJobState(
+                JobId: jobId,
+                CheckMode: reader.GetString(0),
+                BaselinePassed: reader.IsDBNull(1) ? null : reader.GetInt64(1) != 0,
+                BestScore: reader.IsDBNull(2) ? null : reader.GetDouble(2),
+                BestCommit: reader.IsDBNull(3) ? null : reader.GetString(3),
+                Branch: reader.IsDBNull(4) ? null : reader.GetString(4),
+                QuietRounds: (int)reader.GetInt64(5));
         }
     }
 

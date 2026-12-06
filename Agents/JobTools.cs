@@ -217,10 +217,10 @@ public sealed class CheckJobTool : ICoreTool
             builder.AppendLine(checkOutput);
         }
 
-        var notes = jobStore.ReadNotes(job.Id);
+        var notes = job.Kind == JobKinds.Team ? (File.Exists(jobStore.ChannelPath(job.Id)) ? File.ReadAllText(jobStore.ChannelPath(job.Id)) : "") : jobStore.ReadNotes(job.Id);
         if (notes.Length > 0)
         {
-            builder.AppendLine("His notes:");
+            builder.AppendLine(job.Kind == JobKinds.Team ? "The team channel:" : "His notes:");
             builder.AppendLine(notes.Length > MaximumNotesCharacters ? "…" + notes[^MaximumNotesCharacters..] : notes);
         }
 
@@ -302,5 +302,130 @@ public static class JobText
         var kindText = job.Kind == JobKinds.Goal ? $"goal, round {job.GoalRounds}/{job.GoalMaximumRounds}" : "job";
         var whenText = job.FinishedAt is { } finishedAt ? "finished " + finishedAt.ToString("ddd HH:mm", CultureInfo.InvariantCulture) : job.StartedAt is { } startedAt ? "started " + startedAt.ToString("ddd HH:mm", CultureInfo.InvariantCulture) : "queued " + job.CreatedAt.ToString("ddd HH:mm", CultureInfo.InvariantCulture);
         return $"#{job.Id} \"{job.Title}\" ({kindText}): {job.Status}{(job.Outcome is null ? "" : " · " + job.Outcome)} · {whenText}{(job.Engine is null ? "" : " · on " + job.Engine)} · {job.ToolCalls} tool calls";
+    }
+}
+
+/// <summary>
+/// Starts a team job: Closure A and Closure B on one task as equals, in rounds, sharing a channel (see JobService.Team).
+/// Any task: code, research, a review, a write-up. With a folder they may change code there, on a branch of their own; with a
+/// check, Rhodes measures every round. Shapto approves it once when it touches a folder; read-only team jobs need no card.
+/// </summary>
+public sealed class StartTeamJobTool : ICoreTool, IApprovalRequired
+{
+    private const int DefaultMaximumRounds = 6;
+    private const int DefaultMaximumMinutes = 90;
+
+    private readonly JobStore jobStore;
+    private readonly JobService jobService;
+    private readonly WorkspaceFolder workspaceFolder;
+
+    public StartTeamJobTool(JobStore jobStore, JobService jobService, WorkspaceFolder workspaceFolder)
+    {
+        this.jobStore = jobStore;
+        this.jobService = jobService;
+        this.workspaceFolder = workspaceFolder;
+    }
+
+    public string Name => "start_team_job";
+
+    public string Description =>
+        "Work on something together with Little Handy (Closure B) in the background, as equals: you both work in rounds at the same time " +
+        "(him on haven, you on the laptop while Shapto is quiet), split the work, share a channel, review each other, and it ends when you " +
+        "both agree it's done, the check passes, or the budget runs out. For bigger work: a refactor, an optimization, a review of a whole " +
+        "folder, research with several angles. Optional: a workspace folder to change code in (on its own branch) and a check Rhodes runs " +
+        "each round (pass/fail, or a score where lower is better). The result reaches you in a later turn.";
+
+    public JsonObject ParametersSchema => new()
+    {
+        ["type"] = "object",
+        ["properties"] = new JsonObject
+        {
+            ["title"] = new JsonObject { ["type"] = "string", ["description"] = "A few words." },
+            ["brief"] = new JsonObject { ["type"] = "string", ["description"] = "The task with everything you both need (Little Handy can't see this chat): the goal, where to look, what done means, what the final report needs." },
+            ["folder"] = new JsonObject { ["type"] = "string", ["description"] = "Optional: the workspace folder to change code in, e.g. \"Gungnir\". Leave out for read-only work." },
+            ["check_command"] = new JsonObject { ["type"] = "string", ["description"] = "Optional: one plain command Rhodes runs after each round, in the folder, e.g. \"dotnet test\" or \"bash bench.sh\"." },
+            ["check_mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("pass", "score"), ["description"] = "pass: exit code 0 is good (default). score: the last number it prints, lower is better; only rounds that beat the best are kept." },
+            ["maximum_rounds"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 20, ["description"] = "Default 6." },
+            ["maximum_minutes"] = new JsonObject { ["type"] = "integer", ["minimum"] = 10, ["maximum"] = 480, ["description"] = "Default 90." },
+        },
+        ["required"] = new JsonArray("title", "brief"),
+    };
+
+    public ApprovalRequest? DescribeApproval(JsonElement arguments)
+    {
+        try
+        {
+            var teamInput = Read(arguments);
+            if (teamInput.FolderRelative is null)
+            {
+                return null;
+            }
+
+            var detail = new StringBuilder();
+            detail.AppendLine(teamInput.Brief);
+            detail.AppendLine();
+            detail.AppendLine($"Works in: workspace/{teamInput.FolderRelative}, on a new branch (nothing gets merged).");
+            if (teamInput.CheckCommand is not null)
+            {
+                detail.AppendLine($"Check after every round ({teamInput.CheckMode}): {teamInput.CheckCommand}");
+            }
+
+            detail.AppendLine($"Budget: {teamInput.MaximumRounds} rounds or {teamInput.MaximumMinutes} min; stops early when two rounds bring nothing new.");
+            detail.AppendLine($"Without asking again, for this job only: writes in workspace/{teamInput.FolderRelative}, the check, and build/test/git status/diff there.");
+            detail.Append("Anything else either of them wants still asks you.");
+            return new ApprovalRequest(ApprovalCategories.Command, "Start a team job (Closure + Closure B): " + teamInput.Title, detail.ToString(), "team " + Guid.NewGuid().ToString("N"), "(this job only)");
+        }
+        catch (ToolArgumentException)
+        {
+            return null;
+        }
+    }
+
+    public Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)
+    {
+        var teamInput = Read(arguments);
+        if (ToolContext.IsTestRun)
+        {
+            return Task.FromResult("Started (test run: nothing was queued).");
+        }
+
+        var jobId = jobStore.Create(JobKinds.Team, teamInput.Title, teamInput.Brief, ToolContext.CurrentConversationId, teamInput.FolderRelative, teamInput.CheckCommand, teamInput.MaximumRounds, teamInput.MaximumMinutes);
+        jobStore.SaveTeamState(new TeamJobState(jobId, teamInput.CheckCommand is null ? "none" : teamInput.CheckMode, null, null, null, null, 0));
+        jobService.Signal();
+        return Task.FromResult($"Team job #{jobId} started: you and Little Handy work on it in rounds ({teamInput.MaximumRounds} at most). Your turns in it run in the background while Shapto is quiet. The result reaches you in a later turn; check_job {jobId} shows the channel.");
+    }
+
+    private sealed record TeamInput(string Title, string Brief, string? FolderRelative, string? CheckCommand, string CheckMode, int MaximumRounds, int MaximumMinutes);
+
+    private TeamInput Read(JsonElement arguments)
+    {
+        var title = ToolArguments.GetRequiredString(arguments, "title").Trim();
+        var brief = ToolArguments.GetRequiredString(arguments, "brief").Trim();
+        string? folderRelative = null;
+        if (ToolArguments.GetOptionalString(arguments, "folder") is { Length: > 0 } folderArgument)
+        {
+            var folderPath = workspaceFolder.Resolve(folderArgument);
+            folderRelative = workspaceFolder.ToRelative(folderPath);
+            if (folderRelative.Length == 0 || !Directory.Exists(folderPath))
+            {
+                throw new ToolArgumentException($"There's no folder \"{folderArgument}\" in your workspace. Use list_files, or clone the repo first.");
+            }
+        }
+
+        var checkCommand = ToolArguments.GetOptionalString(arguments, "check_command")?.Trim();
+        if (checkCommand is { Length: 0 })
+        {
+            checkCommand = null;
+        }
+
+        if (checkCommand is not null && (checkCommand.IndexOfAny([';', '&', '|', '`', '>', '<', '\n']) >= 0 || checkCommand.Contains("$(", StringComparison.Ordinal)))
+        {
+            throw new ToolArgumentException("The check must be one plain command: no &&, ;, pipes or redirection. Put several steps in a script in the folder and run that.");
+        }
+
+        var checkMode = ToolArguments.GetOptionalString(arguments, "check_mode")?.Trim().ToLowerInvariant() == "score" ? "score" : "pass";
+        var maximumRounds = ToolArguments.GetOptionalInteger(arguments, "maximum_rounds", DefaultMaximumRounds, 1, 20);
+        var maximumMinutes = ToolArguments.GetOptionalInteger(arguments, "maximum_minutes", DefaultMaximumMinutes, 10, 480);
+        return new TeamInput(title.Length > 80 ? title[..80] : title, brief, folderRelative, checkCommand, checkMode, maximumRounds, maximumMinutes);
     }
 }

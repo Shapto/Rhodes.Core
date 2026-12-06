@@ -84,6 +84,7 @@ The app exposes a broad tool set to the model, including:
 - each job keeps a notes file (`Data/jobs/{id}.md`), so a job stopped by a chat (on the laptop) or a crash carries on from its notes
 - B may delegate one level deep (`ask_helper`), for context isolation only
 - `/goal` in a chat: A sets it up with `start_goal` (workspace folder, a check command, a round and time budget), Shapto approves it once, and B works in rounds until the check Rhodes runs exits 0; it stops on budget or when it stops making progress
+- team jobs (`start_team_job`): A and B work on one task as equals, in rounds and at the same time (B on haven, A on the laptop while it's quiet), splitting the work through claims in a shared channel (`Data/jobs/{id}-channel.md`), reviewing each other, and finishing when both post done, the goal check passes, the budget runs out or two rounds bring nothing new; code changes go on their own branch, and Rhodes's check (pass/fail or a score) keeps or rolls back each round
 - approvals from work without a chat stream (B's jobs, trigger wakes) wait in `GET /approvals/pending`, which the chat page and ShapBot poll and show with the usual buttons; agents never approve each other
 - B's engine is the `[helper]` section of `Data/engines.ini` (url, model, context, enabled), with a cached `/health` check; haven and the laptop each run one piece of background work at a time
 

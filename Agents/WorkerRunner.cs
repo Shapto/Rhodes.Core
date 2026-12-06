@@ -15,6 +15,8 @@ namespace Rhodes.Core.Agents;
 /// OnToolStep is called after every tool call, for progress counters and stuck detection.
 /// FallBackToLaptop: when haven fails mid-run, carry on on the laptop (Little Handy) instead of throwing (background jobs requeue).
 /// NotesPath: the job's notes file, handed back as the report if he never writes a usable one.
+/// AgentName and SystemPrompt run the same loop as someone else: Closure A taking part in a team job. Left out, it's Closure B
+/// with closure-b.md.
 /// </summary>
 public sealed record WorkerRequest(
     string JobText,
@@ -25,7 +27,9 @@ public sealed record WorkerRequest(
     string StatusPrefix,
     bool FallBackToLaptop,
     Func<ToolStep, Task>? OnToolStep = null,
-    string? NotesPath = null);
+    string? NotesPath = null,
+    string? AgentName = null,
+    string? SystemPrompt = null);
 
 /// <summary>
 /// His report, how many tool calls it took, how long, and which engine ended up running it.
@@ -77,7 +81,7 @@ public sealed partial class WorkerRunner
     public async Task<WorkerResult> RunAsync(WorkerRequest request, EngineEndpoint? endpoint, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
-        var (workerName, persona) = await ClosureBPersona.LoadAsync(cancellationToken);
+        var (workerName, persona) = request.SystemPrompt is { } systemPrompt ? (request.AgentName ?? "Closure", systemPrompt) : await ClosureBPersona.LoadAsync(cancellationToken);
         var toolDefinitions = BuildToolDefinitions(request.Tools);
         // The same memories Closure A would get for this text, picked the same way (ChatLoop's rules), read-only:
         // he never writes memories.

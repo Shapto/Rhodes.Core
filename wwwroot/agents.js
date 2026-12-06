@@ -28,7 +28,7 @@ async function fetchJson(url, options) {
 // ---------- jobs ----------
 
 function describeJob(job) {
-    const kindText = job.kind === 'goal' ? 'goal · round ' + job.goalRounds + '/' + job.goalMaximumRounds : 'job';
+    const kindText = job.kind === 'goal' || job.kind === 'team' ? job.kind + ' · round ' + job.goalRounds + '/' + job.goalMaximumRounds : 'job';
     const whenText = job.finishedAt ? 'finished ' + formatAge(job.finishedAt) : job.startedAt ? 'started ' + formatAge(job.startedAt) : 'queued ' + formatAge(job.createdAt);
     return kindText + ' · ' + whenText + (job.engine ? ' · on ' + job.engine : '') + ' · ' + job.toolCalls + ' tool calls';
 }
@@ -93,9 +93,11 @@ async function openJob(jobId) {
     detailElement.replaceChildren();
     addElement(detailElement, 'div', 'mono trigger-meta', describeJob(job) + (job.outcome ? ' · ' + job.outcome : ''));
     if (job.kind === 'goal') addDetailBlock(detailElement, 'GOAL', 'workspace/' + job.goalFolder + '\nDone when this exits 0: ' + job.goalCheck + '\nBudget: ' + job.goalMaximumRounds + ' rounds or ' + job.goalMaximumMinutes + ' min');
+    if (job.kind === 'team') addDetailBlock(detailElement, 'TEAM', (job.goalFolder ? 'workspace/' + job.goalFolder + ' · branch rhodes-team-' + job.id : 'read-only') + (job.goalCheck ? '\nCheck: ' + job.goalCheck : '') + '\nBudget: ' + job.goalMaximumRounds + ' rounds or ' + job.goalMaximumMinutes + ' min');
     addDetailBlock(detailElement, 'BRIEF', job.brief);
     addDetailBlock(detailElement, 'LAST CHECK', job.lastCheckOutput);
     addDetailBlock(detailElement, 'NOTES', jobView.notes);
+    addDetailBlock(detailElement, 'TEAM CHANNEL', jobView.channel);
     addDetailBlock(detailElement, 'REPORT', job.report);
     document.getElementById('cancelJobButton').hidden = !(job.status === 'queued' || job.status === 'running');
     detailPanel.hidden = false;
