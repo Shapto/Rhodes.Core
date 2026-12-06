@@ -71,6 +71,7 @@ builder.Services.AddSingleton<ICoreTool, CloneRepoTool>();
 // blocking inside A's turn; dispatch_job and start_goal hand him background work that JobService runs.
 Rhodes.Core.Agents.ClosureBPersona.EnsureFile(dataFolder);
 builder.Services.AddSingleton<Rhodes.Core.Agents.WorkerRunner>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.StartTeamJobTool>();
 builder.Services.AddSingleton(new Rhodes.Core.Agents.JobStore(Path.Combine(dataFolder, "rhodes.db"), Path.Combine(dataFolder, "jobs")));
 builder.Services.AddSingleton<Rhodes.Core.Agents.JobService>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<Rhodes.Core.Agents.JobService>());
@@ -124,6 +125,8 @@ builder.Services.AddSingleton(serviceProvider => new WebReader(builder.Configura
 
 var personaPath = builder.Configuration["Persona:Path"] ?? Path.Combine(Path.GetDirectoryName(databasePath)!, "persona.md");
 Rhodes.Core.Chat.SystemPrompt.EnsureCodeStyleFile(personaPath);
+// Closure A's persona, for her turns inside team jobs (she runs with her own character there too).
+builder.Services.AddSingleton(new Rhodes.Core.Agents.AgentFiles(personaPath));
 var contextTokens = builder.Configuration.GetValue("Chat:ContextTokens", 64000);
 builder.Services.AddSingleton(new UploadStore(Path.Combine(Path.GetDirectoryName(databasePath)!, "uploads")));
 builder.Services.AddSingleton(new DocumentStore(Path.Combine(Path.GetDirectoryName(databasePath)!, "rhodes.db"), Path.Combine(Path.GetDirectoryName(databasePath)!, "documents")));
@@ -867,7 +870,7 @@ app.MapGet("/approvals/pending", (ApprovalService approvalService) => approvalSe
 
 app.MapGet("/jobs", (int? limit, Rhodes.Core.Agents.JobStore jobStore) => jobStore.List(Math.Clamp(limit ?? 30, 1, 200)));
 app.MapGet("/jobs/{jobId:long}", (long jobId, Rhodes.Core.Agents.JobStore jobStore) =>
-    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId) }) : Results.NotFound());
+    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId), Channel = File.Exists(jobStore.ChannelPath(jobId)) ? File.ReadAllText(jobStore.ChannelPath(jobId)) : "" }) : Results.NotFound());
 app.MapPost("/jobs/{jobId:long}/cancel", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Cancel(jobId) ? Results.Ok() : Results.Conflict("That job isn't waiting or running."));
 app.MapGet("/jobs/status", (Rhodes.Core.Agents.JobService jobService, Rhodes.Core.Engines.HelperEngine helperEngine) =>
     Results.Ok(new { Haven = helperEngine.Status, LaptopBusyWith = helperEngine.LaptopBusyWith, WaitingFor = jobService.DescribeWait(), Name = Rhodes.Core.Agents.ClosureBPersona.ReadName() }));
