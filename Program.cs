@@ -67,6 +67,14 @@ builder.Services.AddSingleton<ICoreTool, EditFileTool>();
 builder.Services.AddSingleton<ICoreTool, DeleteFileTool>();
 builder.Services.AddSingleton<ICoreTool, RunCommandTool>();
 builder.Services.AddSingleton<ICoreTool, CloneRepoTool>();
+// Videos (attached or in the workspace) are read with ffmpeg; files she sends Shapto are copied to Data/outbox.
+Rhodes.Core.Media.VideoReader.TranscribeCommand = builder.Configuration["Media:TranscribeCommand"];
+builder.Services.AddSingleton(new OutboxStore(Path.Combine(dataFolder, "outbox")));
+builder.Services.AddSingleton<ICoreTool, ReadVideoTool>();
+builder.Services.AddSingleton<ICoreTool, CreateZipTool>();
+builder.Services.AddSingleton<ICoreTool, SendFilesTool>();
+// Attached videos can be big: up to 1 GB through the upload form (UploadStore checks the real limits per kind).
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(formOptions => formOptions.MultipartBodyLengthLimit = 1100L * 1024 * 1024);
 // Closure B: his character is Data/closure-b.md (read fresh every job), his loop is WorkerRunner. Little Handy is B used
 // blocking inside A's turn; dispatch_job and start_goal hand him background work that JobService runs.
 Rhodes.Core.Agents.ClosureBPersona.EnsureFile(dataFolder);
@@ -623,7 +631,7 @@ app.MapGet("/uploads/{uploadId}", (string uploadId, UploadStore uploadStore) =>
 
 // The original file as uploaded, for showing attached images on the page.
 app.MapGet("/uploads/{uploadId}/raw", (string uploadId, UploadStore uploadStore) =>
-    uploadStore.LoadFile(uploadId) is { } upload ? Results.File(upload.FileBytes, upload.Record.MediaType ?? "application/octet-stream") : Results.NotFound());
+    uploadStore.FindFilePath(uploadId) is { } filePath ? Results.File(filePath, uploadStore.Load(uploadId)?.Record.MediaType ?? "application/octet-stream", enableRangeProcessing: true) : Results.NotFound());
 
 app.MapPost("/uploads", async (IFormFile file, UploadStore uploadStore, CancellationToken cancellationToken) =>
 {
@@ -636,7 +644,11 @@ app.MapPost("/uploads", async (IFormFile file, UploadStore uploadStore, Cancella
     {
         return Results.BadRequest(exception.Message);
     }
-}).DisableAntiforgery();
+}).DisableAntiforgery().WithMetadata(new RequestSizeLimitAttribute(1100L * 1024 * 1024));
+
+// A file Closure sent with send_files, as a download.
+app.MapGet("/outbox/{outboxId}", (string outboxId, OutboxStore outboxStore) =>
+    outboxStore.Find(outboxId) is { } filePath ? Results.File(filePath, "application/octet-stream", Path.GetFileName(filePath)) : Results.NotFound());
 
 app.MapDelete("/chats/{conversationId}", (string conversationId, ConversationManager conversationManager) => conversationManager.Delete(conversationId) switch
 {

@@ -32,6 +32,11 @@ public sealed partial class JobService
     private const int TeamRoundMaximumSteps = 15;
     private const int MaximumChannelCharactersInRound = 6000;
     private const int QuietRoundsBeforeStop = 2;
+
+    /// <summary>
+    /// How often, while B works and the laptop is busy, Rhodes checks whether A can join the round.
+    /// </summary>
+    private static readonly TimeSpan LaptopJoinCheckInterval = TimeSpan.FromSeconds(15);
     private const int MaximumCheckCharactersInChannel = 1500;
     private static readonly TimeSpan GitTimeout = TimeSpan.FromMinutes(2);
 
@@ -81,14 +86,14 @@ public sealed partial class JobService
             round++;
             var roundStartPost = channel.Count;
             var requestB = BuildTeamRequest(job, "B", round, channel, teamState, havenEndpoint, folderKey, null);
-            var requestA = BuildTeamRequest(job, "A", round, channel, teamState, null, folderKey, personaA);
+            WorkerRequest BuildRequestA() => BuildTeamRequest(job, "A", round, channel, teamState, null, folderKey, personaA);
             WorkerResult? resultA;
             WorkerResult resultB;
             if (havenEndpoint is not null)
             {
                 // The real parallel case: B on haven while A takes the laptop, if Shapto isn't using it.
                 var taskB = workerRunner.RunAsync(requestB, havenEndpoint, cancellationToken);
-                var taskA = TryRunOnLaptopAsync(job, requestA, cancellationToken);
+                var taskA = TryRunOnLaptopAsync(job, BuildRequestA, taskB, channel, cancellationToken);
                 await Task.WhenAll((Task)taskB, taskA);
                 resultB = taskB.Result;
                 resultA = taskA.Result;
@@ -96,8 +101,17 @@ public sealed partial class JobService
             else
             {
                 // haven is down: both on the laptop, one after the other. This whole job already waits for quiet and stops for a chat.
-                resultB = await workerRunner.RunAsync(requestB, null, cancellationToken);
-                resultA = await workerRunner.RunAsync(requestA, null, cancellationToken);
+                try
+                {
+                    resultB = await workerRunner.RunAsync(requestB, null, cancellationToken);
+                    resultA = await workerRunner.RunAsync(BuildRequestA(), null, cancellationToken);
+                }
+                catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException && !cancellationToken.IsCancellationRequested)
+                {
+                    // Both run on the laptop here, so without its model there's nobody to work: the job goes back in the queue
+                    // and carries on from this round once a model answers again.
+                    throw new HelperEngineFailedException("the laptop's model stopped answering: " + exception.Message, exception);
+                }
             }
 
             channel.Post("B", "report", resultB.Report);
@@ -110,7 +124,7 @@ public sealed partial class JobService
             }
             else
             {
-                channel.Post("Rhodes", "note", "Closure (A) sat this round out: Shapto was using the laptop.");
+                channel.Post("Rhodes", "note", "Closure (A) sat this round out: the laptop wasn't free while B worked (Shapto was using it, or a chat stopped her).");
             }
 
             var (keptChange, improved, checkSummary, goalReached) = await SettleTeamRoundAsync(job, round, folderPath, channel, teamState, cancellationToken);
@@ -154,6 +168,9 @@ public sealed partial class JobService
         jobText.AppendLine(round == 1
             ? "First, agree on a split: read the channel, then post a proposal or a claim for the part you'll take (a file, a folder or a question) before you start on it."
             : "Read the channel below first: answer questions to you, deal with objections, and carry on with your part.");
+        jobText.AppendLine(author == "B"
+            ? "Closure only works when Shapto's laptop is free: she may join partway through your turn, or sit a round out. Don't wait for her answer; if nobody has claimed a part, claim one and get on with it."
+            : "You may be joining partway through Little Handy's turn: read what he's claimed and posted, and take a part he hasn't.");
         jobText.AppendLine("Post findings with their evidence as you go. Review your partner's work (their findings, git diff in the folder) and post an objection when something's wrong, with why.");
         jobText.AppendLine("You can't edit a file your partner claimed: ask in the channel instead. Release a claim when you're finished with it.");
         jobText.AppendLine("When you think the whole job is finished, post kind done with why. It ends when you both post done in the same round. Don't post done just to agree.");
@@ -200,15 +217,32 @@ public sealed partial class JobService
     }
 
     /// <summary>
-    /// A's turn while the job runs on haven: only when the laptop is free and Shapto is quiet, and a chat starting stops it.
-    /// Null when she sat the round out.
+    /// A's turn while B works on haven. She joins as soon as the laptop is free and Shapto has been quiet for
+    /// Jobs:LaptopIdleMinutes, even partway through B's turn (her request is built then, so she sees the channel as it is);
+    /// once she's started, the round waits for her. If B finishes before the laptop frees up, she sits the round out.
+    /// A chat starting stops her turn. Null when she sat the round out.
     /// </summary>
-    private async Task<WorkerResult?> TryRunOnLaptopAsync(Job job, WorkerRequest request, CancellationToken jobToken)
+    private async Task<WorkerResult?> TryRunOnLaptopAsync(Job job, Func<WorkerRequest> buildRequest, Task partnerTask, TeamChannel channel, CancellationToken jobToken)
     {
-        if (DescribeLaptopWait() is not null || !await helperEngine.LaptopLock.WaitAsync(0, jobToken))
+        var joinedLate = false;
+        while (DescribeLaptopWait() is not null || !await helperEngine.LaptopLock.WaitAsync(0, jobToken))
         {
-            return null;
+            if (partnerTask.IsCompleted)
+            {
+                return null;
+            }
+
+            joinedLate = true;
+            await Task.WhenAny(partnerTask, Task.Delay(LaptopJoinCheckInterval, jobToken));
+            jobToken.ThrowIfCancellationRequested();
         }
+
+        if (joinedLate)
+        {
+            channel.Post("Rhodes", "note", "Closure (A) joins this round now: the laptop just became free.");
+        }
+
+        var request = buildRequest();
 
         using var laptopCancellation = CancellationTokenSource.CreateLinkedTokenSource(jobToken);
         lock (laptopRunLock)
@@ -223,6 +257,14 @@ public sealed partial class JobService
         }
         catch (OperationCanceledException) when (!jobToken.IsCancellationRequested)
         {
+            return null;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException && !jobToken.IsCancellationRequested)
+        {
+            // The laptop's model went away under her (crashed, unloaded, the engine restarted). That's her turn, not the job:
+            // B's round still counts, and she joins again once the model is back.
+            logger.LogWarning("Team job {JobId}: Closure A's turn ended because the laptop's model stopped answering: {Message}", job.Id, exception.Message);
+            channel.Post("Rhodes", "note", $"Closure (A)'s turn ended early: the laptop's model stopped answering ({exception.Message}). Her edits so far stay; she joins again when it's back.");
             return null;
         }
         finally

@@ -395,8 +395,8 @@ namespace Rhodes.Core.Tools
             }
 
             // "Always allow" remembers the program and its first word, marked as haven's so it never covers workspace commands.
-            var commandStart = string.Join(' ', commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2));
-            return new ApprovalRequest(ApprovalCategories.Command, "Run a command on haven", $"{commandLine}\non {havenConnection.Target}", "haven: " + commandStart, $"\"{commandStart}\" on haven");
+            var (alwaysKey, alwaysLabel) = ApprovalService.DescribeCommandRule(commandLine, "haven: ", " on haven");
+            return new ApprovalRequest(ApprovalCategories.Command, "Run a command on haven", $"{commandLine}\non {havenConnection.Target}", alwaysKey, alwaysLabel);
         }
 
         public async Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)

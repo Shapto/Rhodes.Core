@@ -758,6 +758,56 @@ details.worked {
     color: var(--accent);
 }
 
+.tool-stills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+    .tool-stills img {
+        height: 72px;
+        border: 1px solid var(--line);
+        display: block;
+    }
+
+.sent-file {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin: 6px 0;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    background: var(--chip);
+    color: var(--text-body);
+    text-decoration: none;
+    max-width: 100%;
+}
+
+    .sent-file:hover {
+        border-color: var(--accent);
+    }
+
+    .sent-file .sent-file-icon {
+        padding: 2px 6px;
+        background: var(--accent);
+        color: var(--chip);
+        font-size: 10px;
+    }
+
+    .sent-file .sent-file-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .sent-file .sent-file-size {
+        font-size: 11px;
+        color: var(--text-muted);
+        white-space: nowrap;
+    }
+
 .memory-chip {
     align-self: flex-start;
     padding: 4px 8px;

@@ -63,9 +63,9 @@ namespace Rhodes.Core.Tools
                 return null;
             }
 
-            // "Always allow" remembers the program and its first word ("dotnet build"), never the whole line.
-            var commandStart = string.Join(' ', commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2));
-            return new ApprovalRequest(ApprovalCategories.Command, "Run a command", $"{commandLine}\nin workspace/{workspaceFolder.ToRelative(folderPath)}", commandStart, "\"" + commandStart + "\"");
+            // "Always allow" remembers the program and its first word ("dotnet build"), never the whole line; never for rm, git rm and the like.
+            var (alwaysKey, alwaysLabel) = ApprovalService.DescribeCommandRule(commandLine, "", "");
+            return new ApprovalRequest(ApprovalCategories.Command, "Run a command", $"{commandLine}\nin workspace/{workspaceFolder.ToRelative(folderPath)}", alwaysKey, alwaysLabel);
         }
 
         public async Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)

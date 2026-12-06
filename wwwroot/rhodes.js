@@ -179,6 +179,10 @@ function isImageAttachment(attachment) {
     return attachment.kind === 'image' || (attachment.mode || '').startsWith('image');
 }
 
+function isVideoAttachment(attachment) {
+    return attachment.kind === 'video' || (attachment.mode || '').startsWith('video');
+}
+
 // The file name in a chip opens the file, when the core has it stored (it has an id). Images open in a new tab.
 function addFileName(chipElement, attachment) {
     if (!attachment.id) return addElement(chipElement, 'span', 'file-name', attachment.fileName);
@@ -187,7 +191,7 @@ function addFileName(chipElement, attachment) {
     fileButton.title = 'Open ' + attachment.fileName;
     fileButton.addEventListener('click', clickEvent => {
         clickEvent.stopPropagation();
-        if (isImageAttachment(attachment)) window.open('/uploads/' + encodeURIComponent(attachment.id) + '/raw', '_blank', 'noopener');
+        if (isImageAttachment(attachment) || isVideoAttachment(attachment)) window.open('/uploads/' + encodeURIComponent(attachment.id) + '/raw', '_blank', 'noopener');
         else openFileViewer(attachment.id, attachment.fileName, attachment.estimatedTokens);
     });
     return fileButton;
@@ -249,7 +253,9 @@ function addAttachmentChips(parentElement, attachments) {
         addFileName(chipElement, attachment);
         const sizeText = attachment.estimatedTokens !== undefined ? formatTokens(attachment.estimatedTokens) + ' TOK' : '';
         const imageText = attachment.mode === 'image-unseen' ? 'IMAGE · NOT SEEN (NO VISION)' : 'IMAGE';
-        const sizeElement = addElement(chipElement, 'span', 'file-size', isImageAttachment(attachment) ? imageText : indexed ? sizeText + ' · SEARCHABLE' : tooBig ? sizeText + ' · TOO BIG TO READ YET' : sizeText);
+        const stillCount = (attachment.frameIds || []).length;
+        const videoText = attachment.mode === 'video-unseen' ? 'VIDEO · DETAILS ONLY (NO VISION)' : 'VIDEO · ' + stillCount + ' STILLS · ' + sizeText;
+        const sizeElement = addElement(chipElement, 'span', 'file-size', isVideoAttachment(attachment) ? videoText : isImageAttachment(attachment) ? imageText : indexed ? sizeText + ' · SEARCHABLE' : tooBig ? sizeText + ' · TOO BIG TO READ YET' : sizeText);
         if (indexed) sizeElement.title = 'Too big to read whole: she got its map and the parts matching your message, and can search the rest.';
     }
     return attachmentRow;
@@ -311,10 +317,59 @@ function updateWorkedSummary(closureMessage) {
     closureMessage.workedDetails.hidden = parts.length === 0;
 }
 
-function addToolStep(closureMessage, toolName, argumentsText, resultText) {
+// Tool results mark what isn't text: [[rhodes-images:id,id]] for stills she was shown (read_video),
+// [[rhodes-file:id|name|bytes]] for a file she sent (send_files).
+const toolImagesPattern = /\[\[rhodes-images:([a-f0-9,]+)\]\]/g;
+const toolFilePattern = /\[\[rhodes-file:([a-f0-9]{12})\|([^|\]]+)\|(\d+)\]\]/g;
+
+function parseToolImages(resultText) {
+    return [...String(resultText || '').matchAll(toolImagesPattern)].flatMap(match => match[1].split(',').filter(Boolean));
+}
+
+function parseSentFiles(resultText) {
+    return [...String(resultText || '').matchAll(toolFilePattern)].map(match => ({ id: match[1], fileName: match[2], bytes: Number(match[3]) }));
+}
+
+function stripToolMarkers(resultText) {
+    return String(resultText || '').replace(toolImagesPattern, '').replace(toolFilePattern, '').trim();
+}
+
+function formatBytes(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+    return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+// A file she sent: a download card in her reply.
+function addSentFileCard(closureMessage, sentFile, beforeElement) {
+    const cardElement = beforeElement ? createElementBefore(beforeElement, 'a', 'sent-file') : addElement(closureMessage.bodyElement, 'a', 'sent-file');
+    cardElement.href = '/outbox/' + encodeURIComponent(sentFile.id);
+    cardElement.download = sentFile.fileName;
+    addElement(cardElement, 'span', 'sent-file-icon label', sentFile.fileName.toLowerCase().endsWith('.zip') ? 'ZIP' : 'FILE');
+    addElement(cardElement, 'span', 'sent-file-name', sentFile.fileName);
+    addElement(cardElement, 'span', 'sent-file-size mono', formatBytes(sentFile.bytes) + ' · DOWNLOAD');
+    return cardElement;
+}
+
+function addToolStep(closureMessage, toolName, argumentsText, resultText, fullResultText) {
     const stepElement = addElement(closureMessage.workedDetails, 'div', 'tool-step');
     addElement(stepElement, 'span', 'tool-chip', toolName + (argumentsText ? ' ' + argumentsText : ''));
-    addElement(stepElement, 'span', null, '\n→ ' + resultText);
+    addElement(stepElement, 'span', null, '\n→ ' + stripToolMarkers(resultText));
+    const imageIds = parseToolImages(fullResultText ?? resultText);
+    if (imageIds.length > 0) {
+        const stillsRow = addElement(stepElement, 'div', 'tool-stills');
+        for (const imageId of imageIds) {
+            const stillLink = addElement(stillsRow, 'a', null);
+            stillLink.href = '/uploads/' + encodeURIComponent(imageId) + '/raw';
+            stillLink.target = '_blank';
+            stillLink.rel = 'noopener';
+            const stillImage = addElement(stillLink, 'img', null);
+            stillImage.src = stillLink.href;
+            stillImage.loading = 'lazy';
+            stillImage.alt = 'still';
+        }
+    }
     closureMessage.toolCount++;
     updateWorkedSummary(closureMessage);
 }
@@ -692,8 +747,13 @@ function buildConversationView(conversationView) {
         if (!closureMessage) closureMessage = createClosureMessage(newMessagesContainer, isSummarized);
         if (displayMessage.role === 'tool') {
             const toolName = displayMessage.toolName || 'tool';
-            addToolStep(closureMessage, toolName, '', displayMessage.text.length > 300 ? displayMessage.text.slice(0, 300) + '…' : displayMessage.text);
+            const shownResult = stripToolMarkers(displayMessage.text);
+            addToolStep(closureMessage, toolName, '', shownResult.length > 300 ? shownResult.slice(0, 300) + '…' : shownResult, displayMessage.text);
             if (!toolName.startsWith('handy · ')) addToolMarker(closureMessage, toolName, null);
+            for (const sentFile of parseSentFiles(displayMessage.text)) {
+                closureMessage.openToolMarker = null;
+                addSentFileCard(closureMessage, sentFile, null);
+            }
             const memoryChange = parseMemoryChange(toolName, displayMessage.text);
             if (memoryChange) addMemoryChangeChip(closureMessage, memoryChange);
         } else if (displayMessage.role === 'assistant') {
@@ -874,7 +934,7 @@ function renderPendingAttachments() {
     for (const attachment of pendingAttachments) {
         const chipElement = addElement(chipsFragment, 'span', 'attachment-chip ' + attachment.status);
         addFileName(chipElement, attachment);
-        const sizeTexts = { uploading: 'UPLOADING…', ready: isImageAttachment(attachment) ? 'IMAGE' : formatTokens(attachment.estimatedTokens || 0) + ' TOK', error: attachment.errorText };
+        const sizeTexts = { uploading: isVideoAttachment(attachment) || /\.(mp4|mkv|webm|mov|avi|m4v|flv|wmv|mpg|mpeg|ts)$/i.test(attachment.fileName || '') ? 'UPLOADING · TAKING STILLS…' : 'UPLOADING…', ready: isVideoAttachment(attachment) ? 'VIDEO · ' + formatTokens(attachment.estimatedTokens || 0) + ' TOK + STILLS' : isImageAttachment(attachment) ? 'IMAGE' : formatTokens(attachment.estimatedTokens || 0) + ' TOK', error: attachment.errorText };
         addElement(chipElement, 'span', 'file-size', sizeTexts[attachment.status]);
         const removeButton = addElement(chipElement, 'button', 'chip-remove', '×');
         removeButton.type = 'button';
@@ -1077,6 +1137,10 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                     addToolMarker(closureMessage, chatEvent.toolName, statusLine);
                 }
                 addToolStep(closureMessage, chatEvent.toolName, chatEvent.text, chatEvent.result);
+                for (const sentFile of parseSentFiles(chatEvent.result)) {
+                    closureMessage.openToolMarker = null;
+                    addSentFileCard(closureMessage, sentFile, statusLine);
+                }
                 addTurnTool(chatEvent.toolName);
                 const memoryChange = parseMemoryChange(chatEvent.toolName, chatEvent.result);
                 if (memoryChange) {

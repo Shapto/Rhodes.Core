@@ -173,7 +173,8 @@ public sealed class ApprovalService : IDisposable
                 return decision;
             }
 
-            if (decision == ApprovalDecision.AlwaysAllow)
+            // A one-time key ("once …", for rm and the like) would only clutter the rules list.
+            if (decision == ApprovalDecision.AlwaysAllow && !request.AlwaysKey.StartsWith("once ", StringComparison.Ordinal))
             {
                 AddRule(request.Category, request.AlwaysKey);
             }
@@ -238,7 +239,8 @@ public sealed class ApprovalService : IDisposable
         return ListRules().Any(rule => rule.Category == request.Category && request.Category switch
         {
             ApprovalCategories.Web => requestKey.Equals(rule.Key, StringComparison.OrdinalIgnoreCase) || requestKey.EndsWith("." + rule.Key, StringComparison.OrdinalIgnoreCase),
-            ApprovalCategories.Command => NormalizeCommand(requestKey).StartsWith(NormalizeCommand(rule.Key), StringComparison.OrdinalIgnoreCase),
+            // A rule only covers one plain command: "git status && rm …" or "dotnet build; curl …" always shows a card.
+            ApprovalCategories.Command => IsPlainCommand(request.Detail.Split('\n')[0]) && NormalizeCommand(requestKey).StartsWith(NormalizeCommand(rule.Key), StringComparison.OrdinalIgnoreCase),
             ApprovalCategories.Write => (requestKey + "/").StartsWith(rule.Key.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase),
             ApprovalCategories.Memory => requestKey == rule.Key,
             _ => false,
@@ -309,6 +311,23 @@ public sealed class ApprovalService : IDisposable
     private static bool IsPlainCommand(string commandLine)
     {
         return commandLine.IndexOfAny([';', '&', '|', '`', '>', '<', '\n']) < 0 && !commandLine.Contains("$(", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Commands that delete or rewrite things: their card's "Always allow" only allows this one command, so a rule never
+    /// lets "git rm" or "rm" run without a card again.
+    /// </summary>
+    private static readonly string[] OneTimeOnlyCommandStarts = ["rm", "rmdir", "shred", "dd", "mkfs", "truncate", "git rm", "git clean", "git reset", "git push", "git checkout", "git restore", "git branch", "git stash", "find", "docker rm", "docker rmi", "docker system", "docker volume"];
+
+    /// <summary>
+    /// The "Always allow" key and label for a command card: the program and its first word, or, for a command that deletes
+    /// or rewrites things, a key used only by this card.
+    /// </summary>
+    public static (string AlwaysKey, string AlwaysLabel) DescribeCommandRule(string commandLine, string keyPrefix, string labelSuffix)
+    {
+        var commandStart = string.Join(' ', commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2));
+        var isOneTimeOnly = OneTimeOnlyCommandStarts.Any(oneTimeStart => NormalizeCommand(commandStart).StartsWith(NormalizeCommand(oneTimeStart), StringComparison.OrdinalIgnoreCase));
+        return isOneTimeOnly ? ("once " + Guid.NewGuid().ToString("N"), "(just this once: it deletes or rewrites)") : (keyPrefix + commandStart, "\"" + commandStart + "\"" + labelSuffix);
     }
 
     private static string NormalizeCommand(string commandText)
