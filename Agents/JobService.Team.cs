@@ -106,7 +106,7 @@ public sealed partial class JobService
                     resultB = await workerRunner.RunAsync(requestB, null, cancellationToken);
                     resultA = await workerRunner.RunAsync(BuildRequestA(), null, cancellationToken);
                 }
-                catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException && !cancellationToken.IsCancellationRequested)
+                catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException or LmStudioClient.ModelUnavailableException or LmStudioClient.ModelRestartedException && !cancellationToken.IsCancellationRequested)
                 {
                     // Both run on the laptop here, so without its model there's nobody to work: the job goes back in the queue
                     // and carries on from this round once a model answers again.
@@ -212,8 +212,8 @@ public sealed partial class JobService
 
         var thinkingLevel = folderKey is null ? ThinkingLevel.Full : ThinkingLevel.Code;
         return author == "A"
-            ? new WorkerRequest(jobText.ToString(), memberTools, thinkingLevel, TeamRoundMaximumSteps, null, "closure a", FallBackToLaptop: false, NotesPath: jobStore.ChannelPath(job.Id), AgentName: "Closure", SystemPrompt: systemPromptA)
-            : new WorkerRequest(jobText.ToString(), memberTools, thinkingLevel, TeamRoundMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.ChannelPath(job.Id));
+            ? new WorkerRequest(jobText.ToString(), memberTools, thinkingLevel, TeamRoundMaximumSteps, null, "closure a", FallBackToLaptop: false, NotesPath: jobStore.ChannelPath(job.Id), AgentName: "Closure", SystemPrompt: systemPromptA, ActivityKey: WorkerActivity.KeyFor(job.Id, "Closure (A)"))
+            : new WorkerRequest(jobText.ToString(), memberTools, thinkingLevel, TeamRoundMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.ChannelPath(job.Id), ActivityKey: WorkerActivity.KeyFor(job.Id, "Little Handy (B)"));
     }
 
     /// <summary>
@@ -242,7 +242,25 @@ public sealed partial class JobService
             channel.Post("Rhodes", "note", "Closure (A) joins this round now: the laptop just became free.");
         }
 
-        var request = buildRequest();
+        // What she did this turn, so a turn a chat cuts short still leaves a report (and her next round knows what she read).
+        var finishedSteps = new List<ToolStep>();
+        var builtRequest = buildRequest();
+        var request = builtRequest with
+        {
+            OnToolStep = async toolStep =>
+            {
+                lock (finishedSteps)
+                {
+                    finishedSteps.Add(toolStep);
+                }
+
+                if (builtRequest.OnToolStep is not null)
+                {
+                    await builtRequest.OnToolStep(toolStep);
+                }
+            },
+        };
+        var turnStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         using var laptopCancellation = CancellationTokenSource.CreateLinkedTokenSource(jobToken);
         lock (laptopRunLock)
@@ -257,9 +275,17 @@ public sealed partial class JobService
         }
         catch (OperationCanceledException) when (!jobToken.IsCancellationRequested)
         {
-            return null;
+            // Shapto started a chat: the laptop is his. Her turn stops, but what she did stays as her report.
+            List<ToolStep> stepsSoFar;
+            lock (finishedSteps)
+            {
+                stepsSoFar = [.. finishedSteps];
+            }
+
+            logger.LogInformation("Team job {JobId}: Closure A's turn stopped for a chat after {Steps} tool calls", job.Id, stepsSoFar.Count);
+            return stepsSoFar.Count == 0 ? null : new WorkerResult(DescribeStoppedTurn(stepsSoFar), stepsSoFar.Count, turnStopwatch.Elapsed.TotalSeconds, "laptop");
         }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException && !jobToken.IsCancellationRequested)
+        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException or LmStudioClient.ModelUnavailableException or LmStudioClient.ModelRestartedException && !jobToken.IsCancellationRequested)
         {
             // The laptop's model went away under her (crashed, unloaded, the engine restarted). That's her turn, not the job:
             // B's round still counts, and she joins again once the model is back.
@@ -277,6 +303,24 @@ public sealed partial class JobService
             helperEngine.SetBusy(false, null);
             helperEngine.LaptopLock.Release();
         }
+    }
+
+    /// <summary>
+    /// The report for a turn of A's that a chat cut short: what she ran, with the start of each result, so the next round
+    /// (hers or B's) doesn't redo it.
+    /// </summary>
+    private static string DescribeStoppedTurn(IReadOnlyList<ToolStep> steps)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine($"(Stopped when Shapto started a chat, after {steps.Count} tool calls, before writing a report. What she ran:)");
+        foreach (var step in steps.TakeLast(20))
+        {
+            var arguments = step.Arguments.Length > 100 ? step.Arguments[..100] + "…" : step.Arguments;
+            var firstLine = step.Result.Split('\n', 2)[0];
+            builder.AppendLine($"- {step.ToolName} {arguments} → {(firstLine.Length > 120 ? firstLine[..120] + "…" : firstLine)}");
+        }
+
+        return builder.ToString().TrimEnd();
     }
 
     private sealed record TeamCheckSummary(string Text, double? BestScore, string? BestCommit);

@@ -133,4 +133,4 @@ public interface ITriggerCheck
 /// <summary>
 /// One wake waiting for Closure: the trigger that fired, what it found, and Shapto's instructions for it.
 /// </summary>
-public sealed record TriggerWake(long RunId, long TriggerId, string TriggerName, string Prompt, string FoundText, DateTimeOffset FiredAt);
+public sealed record TriggerWake(long RunId, long TriggerId, string TriggerName, string Prompt, string FoundText, DateTimeOffset FiredAt, string Kind = "");

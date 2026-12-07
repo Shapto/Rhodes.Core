@@ -39,6 +39,8 @@ let reviewPickedForNewChat = false;
 let activeTurnController = null;
 // The chat the running turn belongs to (known once the core sends its id), and whether Stop was pressed before that.
 let activeTurnConversationId = null;
+// True while the active turn is one this page is only watching (started elsewhere or before a reload).
+let activeTurnIsWatch = false;
 let stopRequestedEarly = false;
 // A chat whose turn is still running on the core after the page came back to it (e.g. from home mid-reply).
 let waitingForTurnConversationId = null;
@@ -824,43 +826,54 @@ function stopActiveTurn() {
     activeTurnController.abort();
 }
 
-async function isTurnRunning(conversationId) {
+async function fetchTurnState(conversationId) {
     try {
         const response = await fetch('/chats/' + encodeURIComponent(conversationId) + '/turn');
-        return response.ok && (await response.json()).running === true;
+        return response.ok ? await response.json() : { running: false };
     } catch {
-        return false;
+        return { running: false };
     }
 }
 
-// The page came back to a chat whose reply is still being written on the core: show that, wait, then load the finished reply.
+// The page came back to a chat whose reply is still being written on the core (a reload, or a turn ShapBot started):
+// the turn so far is replayed from the core and then streams live, exactly like a reply sent from this page.
 async function watchRunningTurn(conversationId) {
-    if (waitingForTurnConversationId === conversationId || !(await isTurnRunning(conversationId))) return;
-    if (currentConversationId !== conversationId || activeTurnController) return;
+    if (waitingForTurnConversationId === conversationId) return;
+    let turnState = await fetchTurnState(conversationId);
+    if (!turnState.running || currentConversationId !== conversationId || activeTurnController) return;
     waitingForTurnConversationId = conversationId;
     updateFormState();
-    const closureMessage = createClosureMessage(messagesElement, false);
-    addElement(closureMessage.bodyElement, 'div', 'status', 'still replying… her answer shows up here when she\'s done');
-    const stopWaitingButton = addElement(closureMessage.bodyElement, 'button', 'stop label', '■ STOP');
-    stopWaitingButton.type = 'button';
-    stopWaitingButton.addEventListener('click', () => {
-        stopWaitingButton.disabled = true;
-        requestStop(conversationId);
-    });
-    scrollToBottom();
-
-    while (currentConversationId === conversationId && await isTurnRunning(conversationId)) {
-        await new Promise(resolve => setTimeout(resolve, 2000));
+    try {
+        // The turn's message lands a moment after it starts (a regenerate takes the old reply out first).
+        while (turnState.running && turnState.startIndex == null && currentConversationId === conversationId) {
+            await new Promise(resolve => setTimeout(resolve, 300));
+            turnState = await fetchTurnState(conversationId);
+        }
+        if (!turnState.running || currentConversationId !== conversationId || activeTurnController) {
+            if (currentConversationId === conversationId && !activeTurnController) await loadConversation(conversationId);
+            return;
+        }
+        const conversationView = await fetchConversationView(conversationId);
+        if (!conversationView || currentConversationId !== conversationId || activeTurnController) return;
+        // Everything before the turn as usual; the turn itself is drawn from its events.
+        const turnMessage = conversationView.messages.find(displayMessage => displayMessage.index === turnState.startIndex && displayMessage.role === 'user');
+        conversationView.messages = conversationView.messages.filter(displayMessage => displayMessage.index < turnState.startIndex);
+        const { newMessagesContainer } = buildConversationView(conversationView);
+        messagesElement.replaceChildren(...newMessagesContainer.childNodes);
+        waitingForTurnConversationId = null;
+        await sendMessage(turnMessage ? turnMessage.text : '', turnMessage && turnMessage.attachments ? turnMessage.attachments : [], { watch: true, conversationId, sentAt: turnMessage ? turnMessage.sentAt : null });
+    } finally {
+        if (waitingForTurnConversationId === conversationId) waitingForTurnConversationId = null;
+        updateFormState();
     }
-    if (waitingForTurnConversationId === conversationId) waitingForTurnConversationId = null;
-    updateFormState();
-    refreshChatList();
-    // A stopped turn is rolled back by the core; give it a moment before showing what it kept.
-    await new Promise(resolve => setTimeout(resolve, 500));
-    if (currentConversationId === conversationId && !activeTurnController) await loadConversation(conversationId);
 }
 
 async function openConversation(conversationId) {
+    if (activeTurnController && activeTurnIsWatch) {
+        // Only stops watching; the turn carries on on the core.
+        activeTurnController.abort();
+        activeTurnController = null;
+    }
     if (activeTurnController || compactionInProgress) return;
     stopEditingLastMessage(true);
     storeConversationId(conversationId);
@@ -1000,11 +1013,12 @@ document.addEventListener('visibilitychange', () => {
 
 async function sendMessage(messageText, attachmentsToSend, options) {
     const regenerate = options && options.regenerate;
+    const watch = Boolean(options && options.watch);
     closeOpenQuestionCards();
     const attachmentIds = attachmentsToSend.filter(attachment => attachment.id).map(attachment => attachment.id);
-    const userMessage = createUserMessage(messagesElement, messageText, attachmentsToSend, new Date().toISOString(), false);
+    const userMessage = createUserMessage(messagesElement, messageText, attachmentsToSend, watch ? options.sentAt : new Date().toISOString(), false);
     const closureMessage = createClosureMessage(messagesElement, false);
-    const statusLine = addElement(closureMessage.bodyElement, 'div', 'status', regenerate ? 'regenerating…' : 'waiting…');
+    const statusLine = addElement(closureMessage.bodyElement, 'div', 'status', watch ? 'catching up…' : regenerate ? 'regenerating…' : 'waiting…');
     let answer = null;
     let turnConversationId = currentConversationId;
     let answerFinished = false;
@@ -1012,6 +1026,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
     let turnFailed = false;
     const turnController = new AbortController();
     activeTurnController = turnController;
+    activeTurnIsWatch = watch;
     activeTurnConversationId = currentConversationId;
     stopRequestedEarly = false;
     askForNotificationsOnce();
@@ -1029,7 +1044,10 @@ async function sendMessage(messageText, attachmentsToSend, options) {
     }
 
     function finishAnswer() {
-        if (activeTurnController === turnController) activeTurnController = null;
+        if (activeTurnController === turnController) {
+            activeTurnController = null;
+            activeTurnIsWatch = false;
+        }
         updateFormState();
         if (rerenderAfterTurn && turnConversationId === currentConversationId) {
             rerenderAfterTurn = false;
@@ -1193,7 +1211,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
     }
 
     try {
-        const response = await fetch('/chat/stream', {
+        const response = watch ? await fetch('/chats/' + encodeURIComponent(options.conversationId) + '/turn/stream', { signal: turnController.signal }) : await fetch('/chat/stream', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1237,6 +1255,13 @@ async function sendMessage(messageText, attachmentsToSend, options) {
 
     // A regenerate that failed or was stopped gets its old turn put back by the core; show what the core really has.
     // After a stop, wait a moment so the core has finished putting it back before the chat is reloaded.
+    // A watched turn that ended without an answer was stopped or failed; the core may have rolled it back, so show what it kept.
+    if (watch && !answerFinished && !turnController.signal.aborted && turnConversationId === currentConversationId && !activeTurnController) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        await loadConversation(currentConversationId);
+        return;
+    }
+
     if (regenerate && (turnFailed || !answerFinished) && turnConversationId === currentConversationId) {
         if (!turnFailed) await new Promise(resolve => setTimeout(resolve, 1000));
         await loadConversation(currentConversationId);

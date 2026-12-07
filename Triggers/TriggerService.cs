@@ -151,6 +151,23 @@ public sealed class TriggerService : BackgroundService
     /// <summary>
     /// Queues a wake for a trigger with its last finding, without checking: for trying out a trigger's prompt.
     /// </summary>
+    /// <summary>
+    /// The home page's WRITE ONE NOW: wakes Closure to write a journal entry, through the first journal trigger
+    /// (made, disabled, if there isn't one). Returns the trigger's id.
+    /// </summary>
+    public long WriteJournalNow()
+    {
+        var journalTrigger = triggerStore.List().FirstOrDefault(trigger => trigger.Kind == JournalCheck.JournalKind);
+        var triggerId = journalTrigger?.Id ?? triggerStore.Create(DefaultJournalTrigger);
+        WakeNow(triggerId);
+        return triggerId;
+    }
+
+    /// <summary>
+    /// The journal trigger a new install gets: off, so she only writes when Shapto starts it, until he gives it a time.
+    /// </summary>
+    private static readonly TriggerInput DefaultJournalTrigger = new("journal", false, JournalCheck.JournalKind, new JsonObject { ["time"] = "" }, 1440, false, TriggerActions.Wake, "");
+
     public bool WakeNow(long triggerId)
     {
         var trigger = triggerStore.Get(triggerId);
@@ -228,13 +245,14 @@ public sealed class TriggerService : BackgroundService
             return true;
         }
 
-        if (trigger.Kind == "schedule" && ScheduleCheck.GetTodaysTime(trigger, now) is { } todaysTime)
+        var isScheduled = trigger.Kind is "schedule" or JournalCheck.JournalKind;
+        if (isScheduled && ScheduleCheck.GetTodaysTime(trigger, now) is { } todaysTime)
         {
             return now >= todaysTime && lastCheckedAt < todaysTime;
         }
 
         var sinceLastCheck = now - lastCheckedAt;
-        return sinceLastCheck >= TimeSpan.FromMinutes(trigger.IntervalMinutes) || isCatchUp && trigger.CheckOnWake && trigger.Kind != "schedule" && sinceLastCheck > TimeSpan.FromMinutes(1);
+        return sinceLastCheck >= TimeSpan.FromMinutes(trigger.IntervalMinutes) || isCatchUp && trigger.CheckOnWake && !isScheduled && sinceLastCheck > TimeSpan.FromMinutes(1);
     }
 
     /// <summary>
@@ -247,7 +265,7 @@ public sealed class TriggerService : BackgroundService
         {
             result = TriggerCheckResult.Failed($"unknown kind \"{trigger.Kind}\"", trigger.Cursor);
         }
-        else if (trigger.Kind == "schedule" && trigger.LastCheckedAt is null)
+        else if (trigger.Kind is "schedule" or JournalCheck.JournalKind && trigger.LastCheckedAt is null)
         {
             // A new schedule starts counting from now instead of firing the moment it's saved.
             result = TriggerCheckResult.Ok("waiting for its first scheduled time", null);
@@ -538,6 +556,7 @@ public sealed class TriggerService : BackgroundService
         triggerStore.Create(new TriggerInput("haven containers", true, "haven_container", new JsonObject { ["containers"] = "*" }, 10, true, TriggerActions.Wake,
             "Read the log of the container that stopped or restarted (haven_containers, action logs) and find out why. If it crashed, quote the error lines. If it was stopped on purpose (no errors, clean shutdown), a journal line is enough."));
         triggerStore.Create(new TriggerInput("haven reachable", true, "haven_metric", new JsonObject { ["metric"] = "reachable" }, 10, true, TriggerActions.Card, ""));
+        triggerStore.Create(DefaultJournalTrigger);
         triggerStore.Create(new TriggerInput("example script", false, "script", new JsonObject { ["file"] = "example-check.sh", ["timeout_seconds"] = "60" }, 60, true, TriggerActions.Card, ""));
     }
 

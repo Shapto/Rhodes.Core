@@ -243,7 +243,7 @@ public sealed class ConversationCompactor
             },
         };
 
-        var responseMessage = await lmStudioClient.StreamCompletionAsync(summaryRequest, null, ThinkingLevel.Off, (_, _) => Task.FromResult(true), cancellationToken);
+        var responseMessage = await lmStudioClient.StreamCompletionAsync(summaryRequest, null, ThinkingLevel.Off, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
         var (_, summaryText) = ThinkingSplitter.Split(GetString(responseMessage["content"]), null);
         return summaryText;
     }

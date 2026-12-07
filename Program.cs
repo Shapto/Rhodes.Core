@@ -78,6 +78,7 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(formO
 // Closure B: his character is Data/closure-b.md (read fresh every job), his loop is WorkerRunner. Little Handy is B used
 // blocking inside A's turn; dispatch_job and start_goal hand him background work that JobService runs.
 Rhodes.Core.Agents.ClosureBPersona.EnsureFile(dataFolder);
+builder.Services.AddSingleton<Rhodes.Core.Agents.WorkerActivity>();
 builder.Services.AddSingleton<Rhodes.Core.Agents.WorkerRunner>();
 builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Agents.StartTeamJobTool>();
 builder.Services.AddSingleton(new Rhodes.Core.Agents.JobStore(Path.Combine(dataFolder, "rhodes.db"), Path.Combine(dataFolder, "jobs")));
@@ -250,6 +251,7 @@ builder.Services.AddSingleton<ITriggerCheck, GitRemoteCheck>();
 builder.Services.AddSingleton<ITriggerCheck, HttpCheck>();
 builder.Services.AddSingleton<ITriggerCheck>(new ScriptCheck(triggerScriptsFolder));
 builder.Services.AddSingleton<ITriggerCheck, ScheduleCheck>();
+builder.Services.AddSingleton<ITriggerCheck, JournalCheck>();
 builder.Services.AddSingleton<TriggerService>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<TriggerService>());
 
@@ -282,6 +284,16 @@ builder.Services.AddSingleton(serviceProvider => new MemoryReviewer(
 
 
 var app = builder.Build();
+
+// A crashed laptop model is reloaded by the status check; model calls wait for that and carry on (LmStudioClient).
+{
+    var crashAwareClient = app.Services.GetRequiredService<LmStudioClient>();
+    var statusMonitor = app.Services.GetRequiredService<ModelStatusMonitor>();
+    var crashModelManager = app.Services.GetRequiredService<ModelManager>();
+    crashAwareClient.ReadModelState = () => statusMonitor.Current.State;
+    crashAwareClient.IsAutoLoadPaused = () => crashModelManager.AutoLoadPaused;
+    crashAwareClient.CrashWaitTime = TimeSpan.FromMinutes(Math.Clamp(app.Configuration.GetValue("LmStudio:CrashWaitMinutes", 5), 1, 30));
+}
 app.Logger.LogInformation("Data folder: {DataFolder}", dataFolder);
 
 // Every page and API call needs the access token (see AccessGate); this runs before the pages are served.
@@ -501,8 +513,15 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
     // The page leaving (going home, closing the tab) must not stop the turn: once it's gone, events are dropped
     // and the turn finishes and saves on its own. Only the Stop button cancels it (POST /chats/{id}/stop).
     var pageIsGone = false;
+    Rhodes.Core.Chat.RunningTurns.RunningTurn? loggedTurn = null;
     async Task SendAsync(object payload)
     {
+        // Logged for pages that open this chat mid-turn (GET /chats/{id}/turn/stream), whether or not this page is still here.
+        if (loggedTurn is not null && JsonSerializer.SerializeToNode(payload, webJsonOptions) is System.Text.Json.Nodes.JsonObject loggedEvent)
+        {
+            loggedTurn.Record(loggedEvent);
+        }
+
         if (pageIsGone)
         {
             return;
@@ -534,6 +553,7 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
     ApplyRequestedReviewMode(conversation, chatRequest, conversationStore);
 
     using var runningTurn = runningTurns.Begin(conversation.Id, applicationLifetime.ApplicationStopping);
+    loggedTurn = runningTurn;
     var turnToken = runningTurn.Token;
     await SendAsync(new { type = "conversation", text = conversation.Id });
     RemovedTurn? removedTurn = null;
@@ -563,7 +583,8 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
         }
 
         var userMessageIndex = conversation.Messages.Count;
-        var turnResult = await chatLoop.RunTurnAsync(conversation, messageText, attachmentIds, chatRequest.Client ?? "test page", chatRequest.Thinking ?? "auto", chatEvent => SendAsync(chatEvent), turnToken);
+        runningTurn.StartIndex = userMessageIndex;
+        var turnResult = await chatLoop.RunTurnAsync(conversation, messageText, attachmentIds, chatRequest.Client ?? "test page", chatRequest.Thinking ?? "auto", chatEvent => SendAsync(chatEvent), turnToken, keepPartialOnStop: removedTurn is null);
         turnFinished = true;
         await SendAsync(new { type = "done", text = $"{turnResult.ElapsedSeconds:F1} s", userMessageIndex, replyMessageIndex = conversation.Messages.Count - 1, contextTokens = conversation.LastContextTokens, contextLimit = modelManager.ContextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation), statistics = turnResult.Statistics, sentAt = DateTimeOffset.Now });
 
@@ -580,7 +601,8 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
     }
     catch (OperationCanceledException) when (turnToken.IsCancellationRequested)
     {
-        // I pressed stop (or the core is shutting down); the turn has already been rolled back.
+        // I pressed stop (or the core is shutting down): the turn is kept as far as it got, marked as stopped
+        // (a regenerate's is rolled back instead, and the old turn put back below).
     }
     finally
     {
@@ -622,7 +644,53 @@ app.MapPost("/chats/{conversationId}/stop", (string conversationId, RunningTurns
 
 // Lets a page that comes back to a chat mid-reply know to wait for it instead of showing the chat as if nothing were happening.
 app.MapGet("/chats/{conversationId}/turn", (string conversationId, RunningTurns runningTurns) =>
-    Results.Ok(new { running = runningTurns.IsRunning(conversationId) }));
+    Results.Ok(new { running = runningTurns.IsRunning(conversationId), startIndex = runningTurns.Find(conversationId)?.StartIndex }));
+
+// A running turn as it happens, for a page that opened the chat mid-turn: everything so far, then live until it ends.
+// Leaving this stream doesn't touch the turn.
+app.MapGet("/chats/{conversationId}/turn/stream", async (string conversationId, RunningTurns runningTurns, HttpContext httpContext, CancellationToken cancellationToken) =>
+{
+    if (runningTurns.Find(conversationId) is not { } runningTurn)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+        return;
+    }
+
+    httpContext.Response.ContentType = "text/event-stream";
+    httpContext.Response.Headers.CacheControl = "no-cache";
+    var position = 0;
+    var lastTextLength = 0;
+    try
+    {
+        while (true)
+        {
+            var (events, nextPosition, nextLastTextLength, ended, newEvent) = runningTurn.ReadFrom(position, lastTextLength);
+            foreach (var eventJson in events)
+            {
+                await httpContext.Response.WriteAsync($"data: {eventJson}\n\n", cancellationToken);
+            }
+
+            await httpContext.Response.Body.FlushAsync(cancellationToken);
+            (position, lastTextLength) = (nextPosition, nextLastTextLength);
+            if (ended)
+            {
+                return;
+            }
+
+            // A comment line every 15 s keeps proxies and the browser from dropping a quiet stream (long tool runs, approvals).
+            var keepAlive = Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
+            if (await Task.WhenAny(newEvent, keepAlive) == keepAlive)
+            {
+                await httpContext.Response.WriteAsync(": waiting\n\n", cancellationToken);
+                await httpContext.Response.Body.FlushAsync(cancellationToken);
+            }
+        }
+    }
+    catch (Exception exception) when (exception is OperationCanceledException or IOException)
+    {
+        // The page left; the turn carries on.
+    }
+});
 
 app.MapGet("/chats", (ConversationStore conversationStore) => conversationStore.List(50));
 
@@ -862,6 +930,8 @@ app.MapDelete("/triggers/scripts/{fileName}", (string fileName) =>
 
 app.MapGet("/journal", (int? limit, int? offset, HeartbeatStore heartbeatStore) =>
     Results.Ok(new { Total = heartbeatStore.CountJournal(), Entries = heartbeatStore.ListJournal(Math.Clamp(limit ?? 10, 1, 50), Math.Max(0, offset ?? 0)) }));
+// The home page's WRITE ONE NOW: wakes her to write an entry (as soon as haven or the laptop is free).
+app.MapPost("/journal/write", (TriggerService triggerService) => Results.Ok(new { TriggerId = triggerService.WriteJournalNow() }));
 app.MapDelete("/journal/{entryId:long}", (long entryId, HeartbeatStore heartbeatStore) => heartbeatStore.DeleteJournalEntry(entryId) ? Results.Ok() : Results.NotFound());
 
 app.MapPost("/approvals/{requestId}", (string requestId, ApprovalAnswer approvalAnswer, ApprovalService approvalService) =>
@@ -881,8 +951,8 @@ app.MapGet("/approvals/pending", (ApprovalService approvalService) => approvalSe
 // ---------- Closure B's jobs ----------
 
 app.MapGet("/jobs", (int? limit, Rhodes.Core.Agents.JobStore jobStore) => jobStore.List(Math.Clamp(limit ?? 30, 1, 200)));
-app.MapGet("/jobs/{jobId:long}", (long jobId, Rhodes.Core.Agents.JobStore jobStore) =>
-    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId), Channel = File.Exists(jobStore.ChannelPath(jobId)) ? File.ReadAllText(jobStore.ChannelPath(jobId)) : "" }) : Results.NotFound());
+app.MapGet("/jobs/{jobId:long}", (long jobId, Rhodes.Core.Agents.JobStore jobStore, Rhodes.Core.Agents.WorkerActivity workerActivity) =>
+    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId), Channel = File.Exists(jobStore.ChannelPath(jobId)) ? File.ReadAllText(jobStore.ChannelPath(jobId)) : "", Activity = workerActivity.Describe(jobId) }) : Results.NotFound());
 app.MapPost("/jobs/{jobId:long}/cancel", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Cancel(jobId) ? Results.Ok() : Results.Conflict("That job isn't waiting or running."));
 app.MapGet("/jobs/status", (Rhodes.Core.Agents.JobService jobService, Rhodes.Core.Engines.HelperEngine helperEngine) =>
     Results.Ok(new { Haven = helperEngine.Status, LaptopBusyWith = helperEngine.LaptopBusyWith, WaitingFor = jobService.DescribeWait(), Name = Rhodes.Core.Agents.ClosureBPersona.ReadName() }));

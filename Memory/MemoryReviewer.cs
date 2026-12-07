@@ -173,7 +173,7 @@ namespace Rhodes.Core.Memory
                 new JsonObject { ["role"] = "system", ["content"] = Instructions },
                 new JsonObject { ["role"] = "user", ["content"] = "Memories to review:\n" + listing },
             };
-            var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken);
+            var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
             var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
             var batchIds = batch.Select(memory => memory.Id).ToHashSet();
             var saved = 0;

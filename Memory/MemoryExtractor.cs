@@ -87,7 +87,7 @@ namespace Rhodes.Core.Memory
                 new JsonObject { ["role"] = "user", ["content"] = $"Existing memories that may be related:\n{existingText}\n\nThe chat:\n{transcript}" },
             };
 
-            var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Off, (_, _) => Task.FromResult(true), cancellationToken);
+            var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Off, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
             var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), null);
             var proposals = ParseProposals(answer);
 

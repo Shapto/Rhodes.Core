@@ -245,7 +245,7 @@ public sealed class TriggerStore : IDisposable
         lock (databaseLock)
         {
             using var command = CreateCommand("""
-            SELECT trigger_runs.id, trigger_runs.trigger_id, trigger_runs.trigger_name, COALESCE(triggers.prompt, ''), trigger_runs.text, trigger_runs.checked_at
+            SELECT trigger_runs.id, trigger_runs.trigger_id, trigger_runs.trigger_name, COALESCE(triggers.prompt, ''), trigger_runs.text, trigger_runs.checked_at, COALESCE(triggers.kind, '')
             FROM trigger_runs LEFT JOIN triggers ON triggers.id = trigger_runs.trigger_id
             WHERE trigger_runs.outcome = 'queued'
             ORDER BY trigger_runs.id;
@@ -254,7 +254,7 @@ public sealed class TriggerStore : IDisposable
             var wakes = new List<TriggerWake>();
             while (reader.Read())
             {
-                wakes.Add(new TriggerWake(reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5)).ToLocalTime()));
+                wakes.Add(new TriggerWake(reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5)).ToLocalTime(), reader.GetString(6)));
             }
 
             return wakes;

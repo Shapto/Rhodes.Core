@@ -21,6 +21,8 @@ public sealed class HeartbeatRunner
 {
     private const int MaximumToolSteps = 8;
     private const int RecentJournalCount = 3;
+    private const int JournalWakeRecentEntries = 5;
+    private const int JournalWakeRecentChats = 5;
     private const int MaximumMessageCharacters = 300;
     private const int MaximumAnswerCharacters = 4000;
     private const int MaximumFoundCharacters = 5000;
@@ -76,9 +78,12 @@ public sealed class HeartbeatRunner
         var engineName = endpoint?.Name ?? "laptop";
         var tickLabel = $"{wake.TriggerName} · on {engineName}";
         var tickId = heartbeatStore.StartTick(tickLabel, startedAt);
-        var journalTool = new WriteJournalTool(heartbeatStore, tickId);
+        var isJournalWake = wake.Kind == Triggers.JournalCheck.JournalKind;
+        var journalTool = new WriteJournalTool(heartbeatStore, tickId, isJournalWake ? WriteJournalTool.JournalWakeEntryCharacters : WriteJournalTool.ShortEntryCharacters);
         var cardTool = new LeaveCardTool(heartbeatStore, tickId, ignoreCardLimit: true);
-        var tickTools = wakeTools.Append(journalTool).Append(cardTool).ToList();
+        // A journal wake is for writing: the lookup tools and the pen, no cards.
+        var tickTools = isJournalWake ? wakeTools.Append(journalTool).ToList() : wakeTools.Append(journalTool).Append(cardTool).ToList();
+        var journalNudged = false;
         var toolDefinitions = BuildToolDefinitions(tickTools);
         var steps = new List<ToolStep>();
         int? promptTokens = null;
@@ -89,7 +94,7 @@ public sealed class HeartbeatRunner
             var requestMessages = new JsonArray
             {
                 new JsonObject { ["role"] = "system", ["content"] = systemPrompt },
-                new JsonObject { ["role"] = "user", ["content"] = BuildWakePrompt(wake, startedAt, engineName) },
+                new JsonObject { ["role"] = "user", ["content"] = isJournalWake ? BuildJournalPrompt(wake, startedAt, engineName) : BuildWakePrompt(wake, startedAt, engineName) },
             };
             var completedCalls = new HashSet<string>();
             var note = "";
@@ -102,7 +107,7 @@ public sealed class HeartbeatRunner
                 var responseMessage = await lmStudioClient.StreamCompletionAsync(
                     (JsonArray)requestMessages.DeepClone(),
                     offerTools ? (JsonArray)toolDefinitions.DeepClone() : null,
-                    ThinkingLevel.Light,
+                    isJournalWake ? ThinkingLevel.Full : ThinkingLevel.Light,
                     (deltaKind, deltaText) =>
                     {
                         answerCharacters += deltaKind == LmStudioClient.ContentDelta ? deltaText.Length : 0;
@@ -136,6 +141,15 @@ public sealed class HeartbeatRunner
                         });
                     }
 
+                    continue;
+                }
+
+                if (isJournalWake && !journalTool.EntryWritten && !journalNudged && stepNumber < MaximumToolSteps)
+                {
+                    // Woken to write: an answer in place of an entry gets one reminder to put it in the journal.
+                    journalNudged = true;
+                    requestMessages.Add(new JsonObject { ["role"] = "assistant", ["content"] = answer });
+                    requestMessages.Add(new JsonObject { ["role"] = "user", ["content"] = "You haven't written the entry yet. Put it in your journal now with write_journal, then end with one short line." });
                     continue;
                 }
 
@@ -226,6 +240,71 @@ public sealed class HeartbeatRunner
         builder.AppendLine("You can't message Shapto, change memories or files, or restart things from here, so don't claim you did. Don't invent events.");
         builder.AppendLine("End with one short line saying what you did, like \"Left a card: /DATA at 93%, mostly Minecraft backups.\"");
         return builder.ToString();
+    }
+
+    /// <summary>
+    /// What she wakes up to when she's woken to write in her journal: the last few chats, her recent entries (so she
+    /// doesn't repeat herself) and Shapto's prompt if he gave one. No finding to look into.
+    /// </summary>
+    private string BuildJournalPrompt(TriggerWake wake, DateTimeOffset now, string engineName)
+    {
+        var builder = new StringBuilder();
+        builder.Append('[').Append(now.ToString("dddd yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)).Append(" · journal time · running on ").Append(engineName).AppendLine("]");
+        builder.AppendLine("Shapto isn't here and nobody is waiting for a reply. You were woken to write in your journal.");
+        if (wake.Prompt.Length > 0)
+        {
+            builder.AppendLine();
+            builder.AppendLine("Shapto's note for this entry:");
+            builder.AppendLine(wake.Prompt);
+        }
+
+        AppendRecentChats(builder, now);
+        var journalEntries = heartbeatStore.ListJournal(JournalWakeRecentEntries);
+        builder.AppendLine();
+        if (journalEntries.Count == 0)
+        {
+            builder.AppendLine("This is your first journal entry.");
+        }
+        else
+        {
+            builder.AppendLine("Your latest journal entries, newest first (build on them; don't repeat them):");
+            foreach (var journalEntry in journalEntries)
+            {
+                builder.Append("- ").Append(journalEntry.WrittenAt.ToString("ddd dd MMM HH:mm", CultureInfo.InvariantCulture)).Append(": ").AppendLine(Shorten(journalEntry.Text, 600));
+            }
+        }
+
+        var lookupTools = string.Join(", ", wakeTools.Select(wakeTool => wakeTool.Name));
+        builder.AppendLine();
+        builder.AppendLine("What to do:");
+        builder.AppendLine($"1. Look back first if you want to ({lookupTools}): reread a chat, check what you remember, look at something you worked on.");
+        builder.AppendLine("2. Then write one entry with write_journal, in your own voice, as a note to yourself: what happened since your last entry, what you made of it, what you're wondering about or want to try. Up to about 400 words.");
+        builder.AppendLine("It's yours, not a report to Shapto (he can read it, though): no to-do lists, no questions for him, no summaries of chats for their own sake. Only write about things that really happened; don't invent events.");
+        builder.AppendLine("You can't message Shapto, change memories or files from here.");
+        builder.AppendLine("End with one short line about what you wrote about.");
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// The last few chats, a line each with what Shapto last said: what a journal entry can look back on.
+    /// </summary>
+    private void AppendRecentChats(StringBuilder builder, DateTimeOffset now)
+    {
+        var recentSummaries = conversationStore.List(JournalWakeRecentChats);
+        if (recentSummaries.Count == 0)
+        {
+            return;
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("Recent chats (read_chat has the whole thing):");
+        foreach (var chatSummary in recentSummaries)
+        {
+            var conversation = conversationManager.Get(chatSummary.Id);
+            var lastUserMessage = conversation?.Messages.LastOrDefault(message => GetString(message["role"]) == "user");
+            builder.Append("- \"").Append(chatSummary.Title.Length == 0 ? "untitled" : chatSummary.Title).Append("\" (id ").Append(chatSummary.Id).Append("), ").Append(DescribeAge(now, chatSummary.UpdatedAt.ToLocalTime())).Append(" ago");
+            builder.AppendLine(lastUserMessage is null ? "" : ". He last said: " + Shorten(GetString(lastUserMessage["rhodes_display_text"]) ?? "", MaximumMessageCharacters));
+        }
     }
 
     /// <summary>

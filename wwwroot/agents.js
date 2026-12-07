@@ -94,6 +94,7 @@ async function openJob(jobId) {
     addElement(detailElement, 'div', 'mono trigger-meta', describeJob(job) + (job.outcome ? ' · ' + job.outcome : ''));
     if (job.kind === 'goal') addDetailBlock(detailElement, 'GOAL', 'workspace/' + job.goalFolder + '\nDone when this exits 0: ' + job.goalCheck + '\nBudget: ' + job.goalMaximumRounds + ' rounds or ' + job.goalMaximumMinutes + ' min');
     if (job.kind === 'team') addDetailBlock(detailElement, 'TEAM', (job.goalFolder ? 'workspace/' + job.goalFolder + ' · branch rhodes-team-' + job.id : 'read-only') + (job.goalCheck ? '\nCheck: ' + job.goalCheck : '') + '\nBudget: ' + job.goalMaximumRounds + ' rounds or ' + job.goalMaximumMinutes + ' min');
+    if (job.status === 'running') addDetailBlock(detailElement, 'RIGHT NOW', (jobView.activity || []).length > 0 ? jobView.activity.join('\n') : 'no turn running (between rounds, or waiting for the laptop)');
     addDetailBlock(detailElement, 'BRIEF', job.brief);
     addDetailBlock(detailElement, 'LAST CHECK', job.lastCheckOutput);
     addDetailBlock(detailElement, 'NOTES', jobView.notes);

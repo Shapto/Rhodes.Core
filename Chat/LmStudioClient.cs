@@ -82,6 +82,38 @@ public sealed class LmStudioClient
     /// </summary>
     public sealed class ThinkingLimitException(string message) : Exception(message);
 
+    /// <summary>
+    /// The laptop's model went away mid-request (crashed, killed, unloaded) and came back, but the reply had already started
+    /// streaming, so it can't simply be sent again here: the caller undoes what it showed and redoes the step.
+    /// Thrown only after WaitForModelAsync succeeded, so the caller can retry straight away.
+    /// </summary>
+    public sealed class ModelRestartedException(string message) : Exception(message);
+
+    /// <summary>
+    /// The laptop's model went away and didn't come back in time (or its reload failed).
+    /// </summary>
+    public sealed class ModelUnavailableException(string message, Exception? innerException = null) : Exception(message, innerException);
+
+    /// <summary>
+    /// How many times one request is sent again after the model crashed under it.
+    /// </summary>
+    private const int MaximumCrashRetries = 2;
+
+    /// <summary>
+    /// How long to wait for a crashed model to load again (LmStudio:CrashWaitMinutes).
+    /// </summary>
+    public TimeSpan CrashWaitTime { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// The model status check's current state (ModelStates), set at startup; the status check itself reloads a crashed model.
+    /// </summary>
+    public Func<string>? ReadModelState { get; set; }
+
+    /// <summary>
+    /// Whether the status check has given up loading (a failed load), so waiting is pointless.
+    /// </summary>
+    public Func<bool>? IsAutoLoadPaused { get; set; }
+
     public double? LastTokensPerSecond { get; private set; }
 
     public LmStudioClient(EngineManager engineManager, ModelManager modelManager, ThinkingEffortSettings thinkingEffortSettings, string? apiKey, ILogger<LmStudioClient> logger)
@@ -110,8 +142,11 @@ public sealed class LmStudioClient
     /// samplingAdjustments (e.g. a scratch chat's own temperature) win over both the presets and the model's own sampling.
     /// endpoint sends the request somewhere other than the laptop's active engine (Closure B's engine on haven, a
     /// llama-server): Qwen's sampling presets are used there, and nothing about it is counted in the laptop's statistics.
+    /// If the laptop's model crashes mid-request, this waits for it to load again and sends the request again; once part of
+    /// the reply has reached onDelta it throws ModelRestartedException instead, unless restartFromScratchOnCrash says
+    /// onDelta can simply see the reply again from the start.
     /// </summary>
-    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null, EngineEndpoint? endpoint = null)
+    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null, EngineEndpoint? endpoint = null, bool restartFromScratchOnCrash = false)
     {
         var requestBody = new JsonObject
         {
@@ -188,14 +223,48 @@ public sealed class LmStudioClient
             ? ReportStrataProgressAsync(strataEngine.LogPath, emitEvent, progressStop.Token)
             : Task.CompletedTask;
 
-        var stopwatch = Stopwatch.StartNew();
-        using var request = new HttpRequestMessage(HttpMethod.Post, (endpoint?.BaseUrl ?? engineManager.BaseUrl) + "/chat/completions")
-        {
-            Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json"),
-        };
+        var requestText = requestBody.ToJsonString();
         try
         {
-            return await ReadCompletionAsync(request, stopwatch, onDelta, emitEvent, progressStop, endpoint?.Name, cancellationToken);
+            for (var attempt = 0; ; attempt++)
+            {
+                var stopwatch = Stopwatch.StartNew();
+                using var request = new HttpRequestMessage(HttpMethod.Post, (endpoint?.BaseUrl ?? engineManager.BaseUrl) + "/chat/completions")
+                {
+                    Content = new StringContent(requestText, Encoding.UTF8, "application/json"),
+                };
+                // llama-server always ends a stream with a finish reason and [DONE]; RustingStrata isn't held to that.
+                var streamState = new StreamState { RequireProperEnd = endpoint is not null || !isStrata };
+                try
+                {
+                    return await ReadCompletionAsync(request, stopwatch, onDelta, emitEvent, progressStop, endpoint?.Name, streamState, cancellationToken);
+                }
+                catch (Exception exception) when (endpoint is null && !cancellationToken.IsCancellationRequested && LooksLikeModelCrash(exception))
+                {
+                    // The laptop's model went away under the request (the 22:02 kind: the process died mid-prompt). The status
+                    // check reloads it by itself; wait for that, then send the same request again, unless it had already
+                    // started streaming (the caller has shown part of it and has to undo that first).
+                    logger.LogWarning("The model stopped answering mid-request ({Message}); waiting for it to load again", exception.Message);
+                    if (emitEvent is not null)
+                    {
+                        await EmitSafelyAsync(emitEvent, "the model crashed · waiting for it to load again…");
+                    }
+
+                    await WaitForModelAsync(cancellationToken, exception);
+                    // A caller whose onDelta only watches (titles, memories, summaries) can just be fed the reply again from the start.
+                    if (streamState.DeliveredAnything && !restartFromScratchOnCrash)
+                    {
+                        throw new ModelRestartedException($"the model crashed mid-reply and loaded again ({exception.Message})");
+                    }
+
+                    if (attempt >= MaximumCrashRetries)
+                    {
+                        throw new ModelUnavailableException($"the model crashed {attempt + 1} times on this request: {exception.Message}", exception);
+                    }
+
+                    logger.LogInformation("The model is back; sending the request again (attempt {Attempt})", attempt + 2);
+                }
+            }
         }
         finally
         {
@@ -204,7 +273,80 @@ public sealed class LmStudioClient
         }
     }
 
-    private async Task<JsonObject> ReadCompletionAsync(HttpRequestMessage request, Stopwatch stopwatch, Func<string, string, Task<bool>> onDelta, Func<ChatEvent, Task>? emitEvent, CancellationTokenSource progressStop, string? endpointName, CancellationToken cancellationToken)
+    /// <summary>
+    /// How far a stream got, so a crash can tell whether the caller has already shown part of the reply.
+    /// </summary>
+    private sealed class StreamState
+    {
+        public bool DeliveredAnything { get; set; }
+
+        public bool RequireProperEnd { get; init; }
+    }
+
+    /// <summary>
+    /// The stream ended before llama-server said it was done: the connection dropped, usually because the model's process died.
+    /// </summary>
+    private sealed class StreamCutOffException(string message) : IOException(message);
+
+    /// <summary>
+    /// Whether a failed request looks like the model going away rather than a bad request: the connection broke or the stream
+    /// was cut off, or the server failed while the model isn't online. A too-long prompt (400, model online) isn't a crash.
+    /// </summary>
+    private bool LooksLikeModelCrash(Exception exception)
+    {
+        if (exception is HttpRequestException or IOException)
+        {
+            return true;
+        }
+
+        if (exception is InvalidOperationException && exception.Message.StartsWith("Model server returned", StringComparison.Ordinal))
+        {
+            var modelOnline = ReadModelState?.Invoke() == ModelStates.Online;
+            var serverError = exception.Message.StartsWith("Model server returned 5", StringComparison.Ordinal);
+            var connectionText = exception.Message.Contains("connection", StringComparison.OrdinalIgnoreCase) || exception.Message.Contains("not loaded", StringComparison.OrdinalIgnoreCase) || exception.Message.Contains("unavailable", StringComparison.OrdinalIgnoreCase);
+            return !modelOnline || serverError || connectionText;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Waits until the laptop's model is online again (the status check reloads it), up to CrashWaitTime.
+    /// Throws ModelUnavailableException if it doesn't come back or its reload failed.
+    /// </summary>
+    public async Task WaitForModelAsync(CancellationToken cancellationToken, Exception? cause = null)
+    {
+        if (ReadModelState is null)
+        {
+            throw new ModelUnavailableException("the model stopped answering", cause);
+        }
+
+        // The status check polls every 5 s: give it time to notice the model is gone, so "online" below is the reloaded one.
+        await Task.Delay(TimeSpan.FromSeconds(6), cancellationToken);
+        var waitStopwatch = Stopwatch.StartNew();
+        var onlineChecks = 0;
+        while (waitStopwatch.Elapsed < CrashWaitTime)
+        {
+            if (IsAutoLoadPaused?.Invoke() == true)
+            {
+                throw new ModelUnavailableException("the model is unloaded and won't load by itself (its reload failed, or it was unloaded on purpose) · press LOAD on the home page", cause);
+            }
+
+            // Two online readings in a row, so a status that hasn't caught up yet isn't taken for the reload.
+            onlineChecks = ReadModelState() == ModelStates.Online ? onlineChecks + 1 : 0;
+            if (onlineChecks >= 2)
+            {
+                logger.LogInformation("The model is online again after {Seconds:0} s", waitStopwatch.Elapsed.TotalSeconds + 6);
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
+        }
+
+        throw new ModelUnavailableException($"the model crashed and wasn't back within {CrashWaitTime.TotalMinutes:0} min", cause);
+    }
+
+    private async Task<JsonObject> ReadCompletionAsync(HttpRequestMessage request, Stopwatch stopwatch, Func<string, string, Task<bool>> onDelta, Func<ChatEvent, Task>? emitEvent, CancellationTokenSource progressStop, string? endpointName, StreamState streamState, CancellationToken cancellationToken)
     {
         using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -223,6 +365,8 @@ public sealed class LmStudioClient
         JsonNode? timings = null;
         double? firstTokenSeconds = null;
         var keepReading = true;
+        var sawDone = false;
+        var sawFinishReason = false;
 
         while (keepReading && await reader.ReadLineAsync(cancellationToken) is { } line)
         {
@@ -234,10 +378,16 @@ public sealed class LmStudioClient
             var payload = line["data:".Length..].Trim();
             if (payload == "[DONE]")
             {
+                sawDone = true;
                 break;
             }
 
             var chunk = JsonNode.Parse(payload);
+            if (chunk?["error"] is { } streamError)
+            {
+                throw new InvalidOperationException($"Model server returned an error mid-stream: {streamError.ToJsonString()}");
+            }
+
             usage = chunk?["usage"] ?? usage;
             timings = chunk?["timings"] ?? timings;
             if (chunk?["prompt_progress"] is JsonObject promptProgress && emitEvent is not null && firstTokenSeconds is null)
@@ -246,6 +396,7 @@ public sealed class LmStudioClient
             }
 
             var choices = chunk?["choices"] as JsonArray;
+            sawFinishReason |= choices is { Count: > 0 } && choices[0]?["finish_reason"] is JsonValue;
             var delta = choices is { Count: > 0 } ? choices[0]?["delta"] : null;
             if (delta is null)
             {
@@ -263,6 +414,7 @@ public sealed class LmStudioClient
             if (!string.IsNullOrEmpty(reasoningText))
             {
                 reasoningBuilder.Append(reasoningText);
+                streamState.DeliveredAnything = true;
                 keepReading = await onDelta(ReasoningDelta, reasoningText);
             }
 
@@ -270,6 +422,7 @@ public sealed class LmStudioClient
             if (keepReading && !string.IsNullOrEmpty(contentText))
             {
                 contentBuilder.Append(contentText);
+                streamState.DeliveredAnything = true;
                 keepReading = await onDelta(ContentDelta, contentText);
             }
 
@@ -277,6 +430,13 @@ public sealed class LmStudioClient
             {
                 AccumulateToolCalls(toolCallParts, toolCallDeltas);
             }
+        }
+
+        // A stream that just ends, without [DONE] or a finish reason and without us stopping it, was cut off: taking it as the
+        // whole reply would hand the caller half an answer (or a half-written tool call) as if it were finished.
+        if (streamState.RequireProperEnd && keepReading && !sawDone && !sawFinishReason)
+        {
+            throw new StreamCutOffException("the reply stream ended before the model finished (connection dropped)");
         }
 
         logger.LogInformation(

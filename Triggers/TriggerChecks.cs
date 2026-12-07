@@ -648,6 +648,33 @@ public sealed class ScriptCheck : ITriggerCheck
 /// No check at all: fires on its schedule, for chores ("every night, look over the day's chats for loose ends").
 /// With a time it fires once a day after that time, catching up when the laptop wakes if it slept through it.
 /// </summary>
+/// <summary>
+/// Closure writes in her journal: she looks back over recent chats, jobs and her earlier entries and writes what she's been
+/// thinking. Always fires, like a schedule; usually started by hand (WRITE ONE NOW on the home page, or WAKE NOW here).
+/// </summary>
+public sealed class JournalCheck : ITriggerCheck
+{
+    public const string JournalKind = "journal";
+
+    public string Kind => JournalKind;
+
+    public string Title => "journal: Closure writes an entry";
+
+    public string Description => "She looks back over recent chats, jobs and her earlier entries and writes one journal entry. Fires every interval, or once a day after the time below; leave it disabled to only write when you start it. The prompt can give her something to write about.";
+
+    public int DefaultIntervalMinutes => 1440;
+
+    public IReadOnlyList<TriggerField> Fields =>
+    [
+        new("time", "Daily at (HH:mm)", "text", "", "Optional. When set, the interval is ignored and she writes once a day after this time."),
+    ];
+
+    public Task<TriggerCheckResult> RunAsync(TriggerDefinition trigger, CancellationToken cancellationToken)
+    {
+        return Task.FromResult(TriggerCheckResult.Bad("time to write in the journal", null, isEvent: true));
+    }
+}
+
 public sealed class ScheduleCheck : ITriggerCheck
 {
     public string Kind => "schedule";

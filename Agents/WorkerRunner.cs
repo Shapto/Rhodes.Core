@@ -29,7 +29,8 @@ public sealed record WorkerRequest(
     Func<ToolStep, Task>? OnToolStep = null,
     string? NotesPath = null,
     string? AgentName = null,
-    string? SystemPrompt = null);
+    string? SystemPrompt = null,
+    string? ActivityKey = null);
 
 /// <summary>
 /// His report, how many tool calls it took, how long, and which engine ended up running it.
@@ -64,9 +65,18 @@ public sealed partial class WorkerRunner
     private readonly Memory.MemoryRanker memoryRanker;
     private readonly ILogger<WorkerRunner> logger;
     private readonly int laptopContextTokens;
+    private readonly WorkerActivity workerActivity;
 
-    public WorkerRunner(LmStudioClient lmStudioClient, ApprovalService approvalService, HelperEngine helperEngine, Memory.MemoryRanker memoryRanker, IConfiguration configuration, ILogger<WorkerRunner> logger)
+    /// <summary>
+    /// How long one model call may go without the model writing anything before it counts as stuck (Jobs:StallMinutes).
+    /// Generous, because nothing streams while a big prompt is read in.
+    /// </summary>
+    private readonly TimeSpan stallTimeout;
+
+    public WorkerRunner(LmStudioClient lmStudioClient, ApprovalService approvalService, HelperEngine helperEngine, Memory.MemoryRanker memoryRanker, WorkerActivity workerActivity, IConfiguration configuration, ILogger<WorkerRunner> logger)
     {
+        this.workerActivity = workerActivity;
+        stallTimeout = TimeSpan.FromMinutes(Math.Max(1, configuration.GetValue("Jobs:StallMinutes", 10)));
         this.memoryRanker = memoryRanker;
         this.lmStudioClient = lmStudioClient;
         this.approvalService = approvalService;
@@ -79,6 +89,95 @@ public sealed partial class WorkerRunner
     /// Runs the loop on endpoint (haven), or on the laptop's engine when endpoint is null.
     /// </summary>
     public async Task<WorkerResult> RunAsync(WorkerRequest request, EngineEndpoint? endpoint, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await RunCoreAsync(request, endpoint, cancellationToken);
+        }
+        finally
+        {
+            if (request.ActivityKey is { } activityKey)
+            {
+                workerActivity.Clear(activityKey);
+            }
+        }
+    }
+
+    private void ReportActivity(WorkerRequest request, string text)
+    {
+        if (request.ActivityKey is { } activityKey)
+        {
+            workerActivity.Set(activityKey, text);
+        }
+    }
+
+    /// <summary>
+    /// One model call, with a watchdog: if the model writes nothing for stallTimeout, the call is given up on with an
+    /// InvalidOperationException saying so (haven gets marked down and the work moves on; on the laptop, the caller decides).
+    /// </summary>
+    private async Task<JsonObject> CallModelAsync(WorkerRequest request, string workerName, int stepNumber, JsonArray stepMessages, JsonArray? toolDefinitions, EngineEndpoint? endpoint, CancellationToken cancellationToken)
+    {
+        var engineName = endpoint?.Name ?? "the laptop";
+        ReportActivity(request, $"step {stepNumber + 1}: waiting for the model on {engineName}");
+        using var stallSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var lastOutputTicks = DateTimeOffset.UtcNow.UtcTicks;
+        var wroteAnything = false;
+        var stalled = false;
+        var callStopwatch = Stopwatch.StartNew();
+        var watchdog = Task.Run(async () =>
+        {
+            while (!stallSource.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), stallSource.Token);
+                if (DateTimeOffset.UtcNow.UtcTicks - Interlocked.Read(ref lastOutputTicks) > stallTimeout.Ticks)
+                {
+                    stalled = true;
+                    stallSource.Cancel();
+                }
+            }
+        });
+        try
+        {
+            var responseMessage = await lmStudioClient.StreamCompletionAsync(stepMessages, toolDefinitions, request.ThinkingLevel, (_, _) =>
+            {
+                Interlocked.Exchange(ref lastOutputTicks, DateTimeOffset.UtcNow.UtcTicks);
+                if (request.ActivityKey is { } activityKey)
+                {
+                    if (!wroteAnything)
+                    {
+                        wroteAnything = true;
+                        workerActivity.Set(activityKey, $"step {stepNumber + 1}: the model is writing on {engineName}");
+                    }
+
+                    workerActivity.Touch(activityKey);
+                }
+
+                return Task.FromResult(true);
+            }, stallSource.Token, endpoint: endpoint);
+            logger.LogInformation("{WorkerName} step {Step}: the model answered on {Engine} in {Seconds:0.0} s", workerName, stepNumber + 1, engineName, callStopwatch.Elapsed.TotalSeconds);
+            return responseMessage;
+        }
+        catch (OperationCanceledException) when (stalled && !cancellationToken.IsCancellationRequested)
+        {
+            var reason = wroteAnything ? $"the model on {engineName} stopped writing for {stallTimeout.TotalMinutes:0} min" : $"the model on {engineName} sent nothing for {stallTimeout.TotalMinutes:0} min (stuck, or busy with something else)";
+            logger.LogWarning("{WorkerName} step {Step}: {Reason}; giving up on this call", workerName, stepNumber + 1, reason);
+            throw new InvalidOperationException(reason);
+        }
+        finally
+        {
+            stallSource.Cancel();
+            try
+            {
+                await watchdog;
+            }
+            catch (OperationCanceledException)
+            {
+                // The watchdog stops with the call.
+            }
+        }
+    }
+
+    private async Task<WorkerResult> RunCoreAsync(WorkerRequest request, EngineEndpoint? endpoint, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
         var (workerName, persona) = request.SystemPrompt is { } systemPrompt ? (request.AgentName ?? "Closure", systemPrompt) : await ClosureBPersona.LoadAsync(cancellationToken);
@@ -110,6 +209,7 @@ public sealed partial class WorkerRunner
         await EmitAsync(request.EmitEvent, new ChatEvent("status", $"{request.StatusPrefix}: starting{(endpoint is null ? "" : " on haven")}…"));
 
         var forceReport = false;
+        var crashRetries = 0;
         var contextRetried = false;
         var reportRetried = false;
         for (var stepNumber = 0; stepNumber <= request.MaximumSteps; stepNumber++)
@@ -139,7 +239,16 @@ public sealed partial class WorkerRunner
             JsonObject responseMessage;
             try
             {
-                responseMessage = await lmStudioClient.StreamCompletionAsync(stepMessages, offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, request.ThinkingLevel, (_, _) => Task.FromResult(true), cancellationToken, endpoint: endpoint);
+                responseMessage = await CallModelAsync(request, workerName, stepNumber, stepMessages, offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, endpoint, cancellationToken);
+            }
+            catch (LmStudioClient.ModelRestartedException exception) when (crashRetries < 2)
+            {
+                // The laptop's model crashed partway through this reply and has loaded again: do the step over.
+                // Tool results so far are kept, so nothing runs twice.
+                crashRetries++;
+                logger.LogWarning("{WorkerName}: {Message}; redoing step {Step}", workerName, exception.Message, stepNumber + 1);
+                stepNumber--;
+                continue;
             }
             catch (InvalidOperationException exception) when (ContextOverflowPattern().IsMatch(exception.Message))
             {
@@ -176,7 +285,7 @@ public sealed partial class WorkerRunner
                 contextTokens = laptopContextTokens;
                 logger.LogWarning("{WorkerName}: haven's engine failed mid-job ({Message}); finishing on the laptop", workerName, exception.Message);
                 await EmitAsync(request.EmitEvent, new ChatEvent("status", $"{request.StatusPrefix}: haven stopped answering · carrying on on the laptop…"));
-                responseMessage = await lmStudioClient.StreamCompletionAsync((JsonArray)stepMessages.DeepClone(), offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, request.ThinkingLevel, (_, _) => Task.FromResult(true), cancellationToken);
+                responseMessage = await CallModelAsync(request, workerName, stepNumber, (JsonArray)stepMessages.DeepClone(), offerTools ? (JsonArray)toolDefinitions.DeepClone() : null, null, cancellationToken);
             }
 
             previousRequestCharacters = requestCharacters;
@@ -212,6 +321,9 @@ public sealed partial class WorkerRunner
                 var argumentsNode = toolCall["function"]?["arguments"];
                 var argumentsText = argumentsNode is JsonValue argumentsValue && argumentsValue.TryGetValue<string>(out var argumentsString) ? argumentsString : argumentsNode?.ToJsonString() ?? "{}";
                 await EmitAsync(request.EmitEvent, new ChatEvent("status", $"{request.StatusPrefix}: {toolName}…"));
+                var shortArguments = argumentsText.Length > 120 ? argumentsText[..120] + "…" : argumentsText;
+                ReportActivity(request, $"step {stepNumber + 1}: running {toolName} {shortArguments} (if this sits here, check for an approval card)");
+                logger.LogInformation("{WorkerName} step {Step}: {ToolName} {Arguments}", workerName, stepNumber + 1, toolName, shortArguments);
                 var result = completedCalls.Add(toolName + "\n" + argumentsText) ? await RunToolAsync(request, workerName, toolName, argumentsText, cancellationToken) : "You already made this exact call; use the result above.";
                 toolCallCount++;
                 var shownResult = result.Length > MaximumShownResultCharacters ? result[..MaximumShownResultCharacters] + "…" : result;

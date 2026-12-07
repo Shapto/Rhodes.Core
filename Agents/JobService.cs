@@ -231,6 +231,13 @@ public sealed partial class JobService : BackgroundService
             jobStore.Requeue(job.Id);
             return true;
         }
+        catch (LmStudioClient.ModelUnavailableException exception)
+        {
+            // The laptop's model crashed and didn't come back in time: not the job's fault. It runs again once it's back.
+            logger.LogWarning("Job {JobId}: {Message}; back in the queue", job.Id, exception.Message);
+            jobStore.Requeue(job.Id);
+            return true;
+        }
         catch (OperationCanceledException)
         {
             if (jobStore.Get(job.Id)?.Status == JobStatuses.Running)
@@ -276,7 +283,7 @@ public sealed partial class JobService : BackgroundService
         }
 
         var tools = BuildTools(job, endpoint, ReadToolNames);
-        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Full, JobMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id));
+        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Full, JobMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id), ActivityKey: WorkerActivity.KeyFor(job.Id, "Little Handy"));
     }
 
     /// <summary>
@@ -390,7 +397,7 @@ public sealed partial class JobService : BackgroundService
         }
 
         var tools = BuildTools(job, endpoint, ReadToolNames.Concat(GoalWriteToolNames));
-        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Code, GoalRoundMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id));
+        return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Code, GoalRoundMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id), ActivityKey: WorkerActivity.KeyFor(job.Id, "Little Handy"));
     }
 
     private void FinishGoal(Job job, string status, string outcome, string lastReport, string lastCheckOutput)

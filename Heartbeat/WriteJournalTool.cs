@@ -10,15 +10,19 @@ namespace Rhodes.Core.Heartbeat;
 public sealed class WriteJournalTool : ICoreTool
 {
     private const int MinimumEntryCharacters = 20;
-    private const int MaximumEntryCharacters = 1200;
+    public const int ShortEntryCharacters = 1200;
+    public const int JournalWakeEntryCharacters = 3000;
 
     private readonly HeartbeatStore heartbeatStore;
     private readonly long tickId;
+    private readonly int maximumEntryCharacters;
 
-    public WriteJournalTool(HeartbeatStore heartbeatStore, long tickId)
+    /// <param name="maximumEntryCharacters">A short note after a trigger, or a real entry when she was woken to write one.</param>
+    public WriteJournalTool(HeartbeatStore heartbeatStore, long tickId, int maximumEntryCharacters = ShortEntryCharacters)
     {
         this.heartbeatStore = heartbeatStore;
         this.tickId = tickId;
+        this.maximumEntryCharacters = maximumEntryCharacters;
     }
 
     public bool EntryWritten { get; private set; }
@@ -37,7 +41,7 @@ public sealed class WriteJournalTool : ICoreTool
             ["entry"] = new JsonObject
             {
                 ["type"] = "string",
-                ["description"] = "The entry, at most about 150 words.",
+                ["description"] = maximumEntryCharacters > ShortEntryCharacters ? "The entry, at most about 400 words." : "The entry, at most about 150 words.",
             },
         },
         ["required"] = new JsonArray("entry"),
@@ -56,9 +60,9 @@ public sealed class WriteJournalTool : ICoreTool
             throw new ToolArgumentException("That entry is too short to be worth keeping. Write a few real sentences, or skip the journal this time.");
         }
 
-        if (entryText.Length > MaximumEntryCharacters)
+        if (entryText.Length > maximumEntryCharacters)
         {
-            entryText = entryText[..MaximumEntryCharacters].TrimEnd() + "…";
+            entryText = entryText[..maximumEntryCharacters].TrimEnd() + "…";
         }
 
         heartbeatStore.AddJournalEntry(tickId, entryText);

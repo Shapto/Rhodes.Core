@@ -164,6 +164,24 @@ async function wakeHerNow() {
 
 // ---------- journal ----------
 
+const writeJournalButton = document.getElementById('writeJournalButton');
+writeJournalButton.addEventListener('click', async () => {
+    writeJournalButton.disabled = true;
+    const writeMeta = document.getElementById('writeJournalMeta');
+    try {
+        const response = await fetch('/journal/write', { method: 'POST' });
+        if (!response.ok) throw new Error(await readErrorText(response));
+        writeMeta.textContent = 'queued · she writes as soon as haven or the laptop is free · it shows up here';
+        lastSeenTickAt = undefined;
+        refreshHeartbeat();
+    } catch (writeError) {
+        writeMeta.textContent = '';
+        await showNotice("COULDN'T START IT", writeError.message);
+    } finally {
+        setTimeout(() => { writeJournalButton.disabled = false; }, 3000);
+    }
+});
+
 function createJournalRow(journalEntry) {
     const rowElement = document.createElement('article');
     rowElement.className = 'journal-row';
@@ -192,7 +210,7 @@ async function loadJournal(reset) {
 
     const entriesFragment = document.createDocumentFragment();
     for (const journalEntry of journalPage.entries) entriesFragment.appendChild(createJournalRow(journalEntry));
-    if (journalPage.total === 0) addElement(entriesFragment, 'span', 'readout-empty', 'empty so far · she writes here only when something is worth it');
+    if (journalPage.total === 0) addElement(entriesFragment, 'span', 'readout-empty', 'empty so far · WRITE ONE NOW, or give the journal trigger a time on the Triggers page');
     if (reset) journalListElement.replaceChildren(entriesFragment);
     else journalListElement.appendChild(entriesFragment);
 

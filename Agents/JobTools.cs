@@ -185,10 +185,12 @@ public sealed class CheckJobTool : ICoreTool
 {
     private const int MaximumNotesCharacters = 3000;
     private readonly JobStore jobStore;
+    private readonly WorkerActivity workerActivity;
 
-    public CheckJobTool(JobStore jobStore)
+    public CheckJobTool(JobStore jobStore, WorkerActivity workerActivity)
     {
         this.jobStore = jobStore;
+        this.workerActivity = workerActivity;
     }
 
     public string Name => "check_job";
@@ -211,6 +213,13 @@ public sealed class CheckJobTool : ICoreTool
         var job = jobStore.Get(jobId) ?? throw new ToolArgumentException($"There's no job #{jobId}. list_jobs shows them.");
         var builder = new StringBuilder();
         builder.AppendLine(JobText.Describe(job));
+        if (job.Status == JobStatuses.Running)
+        {
+            // Tool calls are only counted when a turn ends, so this is how to tell a slow turn from a stuck one.
+            var activityLines = workerActivity.Describe(job.Id);
+            builder.AppendLine(activityLines.Count == 0 ? "Right now: no turn is running (between rounds, or waiting for the laptop)." : "Right now:\n" + string.Join("\n", activityLines.Select(line => "- " + line)));
+        }
+
         if (job.Kind == JobKinds.Goal && job.LastCheckOutput is { Length: > 0 } checkOutput)
         {
             builder.AppendLine($"Last check ({job.GoalCheck}), after round {job.GoalRounds}:");

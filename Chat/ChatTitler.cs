@@ -154,7 +154,7 @@ public sealed class ChatTitler
             new JsonObject { ["role"] = "user", ["content"] = "Name this chat:\n\n" + excerpt },
         };
 
-        var responseMessage = await lmStudioClient.StreamCompletionAsync(titleRequest, null, ThinkingLevel.Off, (_, _) => Task.FromResult(true), cancellationToken);
+        var responseMessage = await lmStudioClient.StreamCompletionAsync(titleRequest, null, ThinkingLevel.Off, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
         var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), null);
         return CleanTitle(answer);
     }

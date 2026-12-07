@@ -19,6 +19,11 @@ namespace Rhodes.Core.Chat;
 /// </summary>
 public sealed partial class ChatLoop
 {
+    /// <summary>
+    /// How many times one turn redoes a step after the model crashed partway through a reply.
+    /// </summary>
+    private const int MaximumCrashRetriesPerTurn = 2;
+
     private const int MaximumToolSteps = 20;
     private const int MaximumCodeToolSteps = 50;
 
@@ -172,10 +177,15 @@ public sealed partial class ChatLoop
         return answerStands ? null : reviewText;
     }
 
-    public async Task<TurnResult> RunTurnAsync(Conversation conversation, string userText, IReadOnlyList<string> attachmentIds, string clientName, string thinkingSetting, Func<ChatEvent, Task>? onEvent, CancellationToken cancellationToken)
+    /// <param name="keepPartialOnStop">
+    /// When the turn is stopped (the Stop button), keep it instead of rolling it back: Shapto's message, the tools that ran,
+    /// and what she had thought and written so far, marked as stopped, so his next message follows on from it.
+    /// </param>
+    public async Task<TurnResult> RunTurnAsync(Conversation conversation, string userText, IReadOnlyList<string> attachmentIds, string clientName, string thinkingSetting, Func<ChatEvent, Task>? onEvent, CancellationToken cancellationToken, bool keepPartialOnStop = false)
     {
         await conversation.TurnLock.WaitAsync(cancellationToken);
         var messageCountBeforeTurn = conversation.Messages.Count;
+        var partialTurn = new PartialTurn();
         ToolContext.CurrentConversationId = conversation.Id;
         ToolContext.EmitEvent = onEvent;
         ToolContext.ReadMemoryIds = [];
@@ -253,6 +263,7 @@ public sealed partial class ChatLoop
             var systemPrompt = await SystemPrompt.LoadAsync(personaPath, cancellationToken);
             var toolSteps = new List<ToolStep>();
             var reasoningParts = new List<string>();
+            partialTurn.EarlierReasoning = reasoningParts;
             int? lastPromptTokens = null;
             int? lastCachedTokens = null;
             double? lastTokensPerSecond = null;
@@ -270,6 +281,8 @@ public sealed partial class ChatLoop
             var claimCheckUsed = false;
             // One fresh try per turn when her thinking loops (see RepetitionDetector); a second loop ends the turn.
             var loopRetryUsed = false;
+            // Steps redone because the model crashed mid-reply and came back (LmStudioClient retries the rest itself).
+            var crashRetries = 0;
             var currentNudge = UnfinishedActionNudge;
             // The last turn's size seeds the estimate, so even this turn's first request is checked before it goes out.
             var previousRequestCharacters = conversation.LastContextTokens is null ? 0 : conversation.LastRequestCharacters;
@@ -310,13 +323,18 @@ public sealed partial class ChatLoop
                 var separateReasoningSeen = false;
                 var thinkingLimitHit = false;
                 var repetitionDetector = new RepetitionDetector();
+                partialTurn.StartStep();
 
-                var responseMessage = await lmStudioClient.StreamCompletionAsync(
+                JsonObject responseMessage;
+                try
+                {
+                responseMessage = await lmStudioClient.StreamCompletionAsync(
                     requestMessages,
                     offerTools ? (JsonArray)toolDefinitions.DeepClone() : null,
                     stepThinkingLevel,
                     async (deltaKind, deltaText) =>
                     {
+                        partialTurn.Add(deltaKind, deltaText);
                         if (deltaKind == LmStudioClient.ReasoningDelta)
                         {
                             separateReasoningSeen = true;
@@ -358,6 +376,20 @@ public sealed partial class ChatLoop
                         return true;
                     },
                     cancellationToken);
+                }
+                catch (LmStudioClient.ModelRestartedException exception) when (crashRetries < MaximumCrashRetriesPerTurn)
+                {
+                    // The model crashed partway through this reply and has loaded again: what it had written goes into the
+                    // thinking block (so the page doesn't show half an answer as hers) and the step starts over. Tool results
+                    // from earlier steps are kept, so nothing that already ran runs twice.
+                    crashRetries++;
+                    logger.LogWarning("Chat {ConversationId}: {Message}; redoing the step", conversation.Id, exception.Message);
+                    await EmitAsync(onEvent, new ChatEvent("moveToReasoning", ""));
+                    await EmitAsync(onEvent, new ChatEvent("reasoning", "\n\n[The model crashed partway through this and has loaded again, so she starts this step over.]\n\n"));
+                    await EmitAsync(onEvent, new ChatEvent("status", "the model is back · starting this step over…"));
+                    stepNumber--;
+                    continue;
+                }
 
                 if (repetitionDetector.LoopDetected)
                 {
@@ -610,6 +642,11 @@ public sealed partial class ChatLoop
                 return new TurnResult(answerText, string.Join("\n\n", reasoningParts), toolSteps, injectedMemories, stopwatch.Elapsed.TotalSeconds, thinkingLevel, statistics);
             }
         }
+        catch (OperationCanceledException) when (keepPartialOnStop && cancellationToken.IsCancellationRequested && conversation.Messages.Count > messageCountBeforeTurn)
+        {
+            KeepStoppedTurn(conversation, messageCountBeforeTurn, partialTurn);
+            throw;
+        }
         catch
         {
             // A failed turn leaves no half-finished messages behind.
@@ -620,6 +657,114 @@ public sealed partial class ChatLoop
         {
             conversation.TurnLock.Release();
         }
+    }
+
+    /// <summary>
+    /// What the step that was running when a turn got stopped had streamed so far, plus the turn's earlier thinking.
+    /// </summary>
+    private sealed class PartialTurn
+    {
+        private readonly StringBuilder stepReasoning = new();
+        private readonly StringBuilder stepContent = new();
+        private readonly object partialLock = new();
+
+        public List<string>? EarlierReasoning { get; set; }
+
+        public void StartStep()
+        {
+            lock (partialLock)
+            {
+                stepReasoning.Clear();
+                stepContent.Clear();
+            }
+        }
+
+        public void Add(string deltaKind, string deltaText)
+        {
+            lock (partialLock)
+            {
+                (deltaKind == LmStudioClient.ReasoningDelta ? stepReasoning : stepContent).Append(deltaText);
+            }
+        }
+
+        public (string Thinking, string Answer) Read()
+        {
+            lock (partialLock)
+            {
+                var (stepThinking, stepAnswer) = ThinkingSplitter.Split(stepContent.ToString(), stepReasoning.ToString());
+                var thinkingParts = (EarlierReasoning ?? []).Append(stepThinking).Where(part => part.Trim().Length > 0);
+                return (string.Join("\n\n", thinkingParts).Trim(), stepAnswer.Trim());
+            }
+        }
+    }
+
+    /// <summary>
+    /// How much of her thinking a stopped reply passes on to the next turn (the end of it, which is where she'd got to).
+    /// </summary>
+    private const int StoppedThinkingCharacters = 6000;
+
+    /// <summary>
+    /// Keeps a stopped turn: tool calls that never got a result get one saying they didn't run (a call without a result
+    /// breaks the chat template), and her unfinished reply is added with her thinking so far, so she can see in the next
+    /// turn where she was. The page shows the reply as stopped.
+    /// </summary>
+    private void KeepStoppedTurn(Conversation conversation, int messageCountBeforeTurn, PartialTurn partialTurn)
+    {
+        var lastToolCallIndex = conversation.Messages.FindLastIndex(message => GetString(message["role"]) == "assistant" && message["tool_calls"] is JsonArray { Count: > 0 });
+        if (lastToolCallIndex >= messageCountBeforeTurn)
+        {
+            var answeredCallIds = conversation.Messages
+                .Skip(lastToolCallIndex + 1)
+                .Where(message => GetString(message["role"]) == "tool")
+                .Select(message => GetString(message["tool_call_id"]))
+                .ToHashSet();
+            foreach (var toolCall in ((JsonArray)conversation.Messages[lastToolCallIndex]["tool_calls"]!).OfType<JsonObject>())
+            {
+                var callId = GetString(toolCall["id"]);
+                if (!answeredCallIds.Contains(callId))
+                {
+                    conversation.Messages.Add(new JsonObject
+                    {
+                        ["role"] = "tool",
+                        ["tool_call_id"] = callId,
+                        ["content"] = "[Not finished: Shapto stopped the reply while this was running, so there's no result. Whatever it was doing may have partly happened.]",
+                        ["rhodes_tool_name"] = GetString(toolCall["function"]?["name"]),
+                    });
+                }
+            }
+        }
+
+        var (thinking, answer) = partialTurn.Read();
+        var thinkingTail = thinking.Length > StoppedThinkingCharacters ? "…" + thinking[^StoppedThinkingCharacters..] : thinking;
+        var modelText = new StringBuilder("[Shapto stopped this reply partway through; I hadn't finished.]");
+        if (thinkingTail.Length > 0)
+        {
+            modelText.Append("\nWhere my thinking had got to when he stopped me:\n").Append(thinkingTail);
+        }
+
+        if (answer.Length > 0)
+        {
+            modelText.Append("\nWhat I'd written to him so far:\n").Append(answer);
+        }
+
+        conversation.Messages.Add(new JsonObject
+        {
+            ["role"] = "assistant",
+            ["content"] = modelText.ToString(),
+            ["rhodes_display_text"] = (answer.Length > 0 ? answer + "\n\n" : "") + "*(stopped)*",
+            ["rhodes_reasoning"] = thinking,
+            ["rhodes_stopped"] = true,
+            ["rhodes_sent_at"] = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
+        });
+        conversation.LastUserMessageAt = DateTimeOffset.Now;
+        if (conversation.Title.Length == 0)
+        {
+            var userText = GetString(conversation.Messages[messageCountBeforeTurn]["rhodes_display_text"]) ?? GetString(conversation.Messages[messageCountBeforeTurn]["content"]) ?? "";
+            conversation.Title = userText.Length > 60 ? userText[..60] + "…" : userText;
+        }
+
+        conversationStore.SaveNewMessages(conversation, messageCountBeforeTurn);
+        logger.LogInformation("Chat {ConversationId}: stopped by Shapto; kept the turn ({Thinking} characters of thinking, {Answer} of answer)", conversation.Id, thinking.Length, answer.Length);
     }
 
     /// <summary>
