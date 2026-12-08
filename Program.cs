@@ -59,6 +59,17 @@ builder.Services.AddSingleton<ICoreTool, AskShaptoTool>();
 var dataFolder = Path.GetDirectoryName(databasePath)!;
 var workspacePath = builder.Configuration["Workspace:Path"] ?? Path.Combine(dataFolder, "workspace");
 builder.Services.AddSingleton(new WorkspaceFolder(workspacePath));
+// Shapto's AGENTS.md notes per workspace folder, and each chat's todo list (Data/todos).
+FolderNotes.Configure(workspacePath);
+TodoLists.Configure(Path.Combine(dataFolder, "todos"));
+builder.Services.AddSingleton<ICoreTool, TodoTool>();
+// Her skills (Data/skills): how-to guides listed in her system prompt, read with skill_view, changed with skill_manage
+// (approved on the card), and proposed by the background review for the Skills page.
+var skillStore = new Rhodes.Core.Skills.SkillStore(Path.Combine(dataFolder, "skills"));
+Rhodes.Core.Chat.SystemPrompt.SkillLibrary = skillStore;
+builder.Services.AddSingleton(skillStore);
+builder.Services.AddSingleton<ICoreTool, SkillViewTool>();
+builder.Services.AddSingleton<ICoreTool, SkillManageTool>();
 builder.Services.AddSingleton(serviceProvider => new ApprovalService(Path.Combine(dataFolder, "rhodes.db"), serviceProvider.GetRequiredService<ILogger<ApprovalService>>()));
 builder.Services.AddSingleton<ICoreTool, ListFilesTool>();
 builder.Services.AddSingleton<ICoreTool, ReadFileTool>();
@@ -71,6 +82,7 @@ builder.Services.AddSingleton<ICoreTool, CloneRepoTool>();
 Rhodes.Core.Media.VideoReader.TranscribeCommand = builder.Configuration["Media:TranscribeCommand"];
 builder.Services.AddSingleton(new OutboxStore(Path.Combine(dataFolder, "outbox")));
 builder.Services.AddSingleton<ICoreTool, ReadVideoTool>();
+builder.Services.AddSingleton<ICoreTool, ViewImageTool>();
 builder.Services.AddSingleton<ICoreTool, CreateZipTool>();
 builder.Services.AddSingleton<ICoreTool, SendFilesTool>();
 // Attached videos can be big: up to 1 GB through the upload form (UploadStore checks the real limits per kind).
@@ -158,6 +170,7 @@ builder.Services.AddSingleton(new ThinkingEffortSettings(
     builder.Configuration[ThinkingEffortSettings.LightSettingKey],
     builder.Configuration[ThinkingEffortSettings.FullSettingKey],
     builder.Configuration[ThinkingEffortSettings.CodeSettingKey]));
+ReasoningReplay.Set(builder.Configuration[ReasoningReplay.SettingKey]);
 builder.Services.AddSingleton(new CompactionSettings(
     builder.Configuration[CompactionSettings.StartSettingKey],
     builder.Configuration[CompactionSettings.TargetSettingKey]));
@@ -247,6 +260,7 @@ builder.Services.AddSingleton(serviceProvider => new HeartbeatRunner(
 var triggerScriptsFolder = Path.Combine(dataFolder, "triggers");
 var triggerStore = new TriggerStore(Path.Combine(dataFolder, "rhodes.db"));
 TriggerService.SeedDefaults(triggerStore, triggerScriptsFolder);
+TriggerService.AddMemoryTidyOnce(triggerStore, triggerScriptsFolder);
 builder.Services.AddSingleton(triggerStore);
 builder.Services.AddSingleton<ITriggerCheck, HavenMetricCheck>();
 builder.Services.AddSingleton<ITriggerCheck, HavenContainerCheck>();
@@ -256,6 +270,7 @@ builder.Services.AddSingleton<ITriggerCheck, HttpCheck>();
 builder.Services.AddSingleton<ITriggerCheck>(new ScriptCheck(triggerScriptsFolder));
 builder.Services.AddSingleton<ITriggerCheck, ScheduleCheck>();
 builder.Services.AddSingleton<ITriggerCheck, JournalCheck>();
+builder.Services.AddSingleton<ITriggerCheck, MemoryTidyCheck>();
 builder.Services.AddSingleton<TriggerService>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<TriggerService>());
 
@@ -273,6 +288,8 @@ builder.Services.AddSingleton(serviceProvider => new ConversationCompactor(
 // Memory upkeep: filing durable facts after a chat goes quiet (and before compaction), and Closure's cleanup proposals.
 builder.Services.AddSingleton<MemoryExtractor>();
 builder.Services.AddHostedService<MemoryPassService>();
+builder.Services.AddSingleton<Rhodes.Core.Skills.SkillReviewService>();
+builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<Rhodes.Core.Skills.SkillReviewService>());
 
 // New chats get their model title once Shapto goes quiet, not mid-conversation (see ChatTitlingService).
 builder.Services.AddSingleton<ChatTitlingService>();
@@ -720,8 +737,17 @@ app.MapPost("/uploads", async (IFormFile file, UploadStore uploadStore, Cancella
 }).DisableAntiforgery().WithMetadata(new RequestSizeLimitAttribute(1100L * 1024 * 1024));
 
 // A file Closure sent with send_files, as a download.
-app.MapGet("/outbox/{outboxId}", (string outboxId, OutboxStore outboxStore) =>
-    outboxStore.Find(outboxId) is { } filePath ? Results.File(filePath, "application/octet-stream", Path.GetFileName(filePath)) : Results.NotFound());
+// ?inline=true serves an image as an image, for the picture the chat page shows above its download card.
+var inlineOutboxTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [".png"] = "image/png", [".jpg"] = "image/jpeg", [".jpeg"] = "image/jpeg", [".gif"] = "image/gif", [".webp"] = "image/webp", [".bmp"] = "image/bmp" };
+app.MapGet("/outbox/{outboxId}", (string outboxId, bool? inline, OutboxStore outboxStore) =>
+{
+    if (outboxStore.Find(outboxId) is not { } filePath)
+    {
+        return Results.NotFound();
+    }
+
+    return inline == true && inlineOutboxTypes.TryGetValue(Path.GetExtension(filePath), out var imageType) ? Results.File(filePath, imageType) : Results.File(filePath, "application/octet-stream", Path.GetFileName(filePath));
+});
 
 app.MapDelete("/chats/{conversationId}", (string conversationId, ConversationManager conversationManager) => conversationManager.Delete(conversationId) switch
 {
@@ -1014,6 +1040,43 @@ app.MapPost("/brief/{cardId:long}", (long cardId, BriefCardUpdate briefCardUpdat
 
 app.MapGet("/memory/proposals", (MemoryReviewer memoryReviewer) => Results.Ok(new { Status = memoryReviewer.GetStatus(), Proposals = memoryReviewer.ListOpenWithMemories() }));
 app.MapPost("/memory/proposals/run", (MemoryReviewer memoryReviewer) => memoryReviewer.Start() ? Results.Ok() : Results.Conflict("A review is already running."));
+// The memory tidy's own changes, newest first, for the memory panel's TIDY CHANGES list (each with UNDO), and TIDY NOW.
+// The Skills page: her skills, the changes the background review proposed, and Shapto's own edits.
+app.MapGet("/skills", (Rhodes.Core.Skills.SkillStore store, Rhodes.Core.Skills.SkillReviewService skillReviewService) =>
+    Results.Ok(new { Skills = store.List(), Proposals = store.ListProposals(), Review = skillReviewService.GetStatus() }));
+app.MapGet("/skills/{name}", (string name, Rhodes.Core.Skills.SkillStore store) =>
+    store.Read(name) is { } skill ? Results.Ok(new { Name = name, skill.Description, skill.Content, Files = store.List().FirstOrDefault(skillInfo => skillInfo.Name == name)?.SupportFiles ?? [] }) : Results.NotFound());
+app.MapPut("/skills/{name}", (string name, Rhodes.Core.Skills.SkillEdit skillEdit, Rhodes.Core.Skills.SkillStore store) =>
+{
+    try
+    {
+        store.Save(name, skillEdit.Description ?? "", skillEdit.Content ?? "");
+        return Results.Ok();
+    }
+    catch (ArgumentException exception)
+    {
+        return Results.BadRequest(exception.Message);
+    }
+});
+app.MapPost("/skills/{name}/archive", (string name, Rhodes.Core.Skills.SkillStore store) => store.Archive(name) ? Results.Ok() : Results.NotFound());
+app.MapPost("/skills/proposals/{proposalId}", (string proposalId, Rhodes.Core.Skills.SkillDecision skillDecision, Rhodes.Core.Skills.SkillStore store) =>
+{
+    try
+    {
+        return Results.Ok(new { Outcome = store.Decide(proposalId, skillDecision.Decision == "accept", skillDecision.Description, skillDecision.Content) });
+    }
+    catch (ArgumentException exception)
+    {
+        return Results.BadRequest(exception.Message);
+    }
+});
+app.MapPost("/skills/review/run", (Rhodes.Core.Skills.SkillReviewService skillReviewService) =>
+{
+    skillReviewService.RequestRun();
+    return Results.Ok();
+});
+app.MapGet("/memory/tidy/changes", (MemoryStore store) => store.ListChanges(500).Where(change => change.ChangedBy == MemoryReviewer.TidyChangedBy).Take(100));
+app.MapPost("/memory/tidy/run", (TriggerService triggerService) => triggerService.RunMemoryTidyNow() ? Results.Ok() : Results.Conflict("A memory review or tidy is already running."));
 app.MapPost("/memory/proposals/{proposalId:long}", (long proposalId, ProposalDecision proposalDecision, MemoryReviewer memoryReviewer) =>
     Results.Ok(new { Outcome = memoryReviewer.Decide(proposalId, proposalDecision.Decision == "accept") }));
 

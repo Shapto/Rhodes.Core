@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Skills · Rhodes</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="rhodes.css">
+    <link rel="stylesheet" href="home.css">
+    <link rel="stylesheet" href="triggers.css">
+    <link rel="stylesheet" href="skills.css">
+</head>
+<body>
+    <div class="home">
+        <header class="home-header">
+            <div class="identity">
+                <div class="portrait cut-small label triggers-portrait" role="img" aria-label="Skills">S</div>
+                <div class="identity-text">
+                    <span class="identity-name label">SKILLS</span>
+                    <span class="identity-line">how she does things, from what worked and what you corrected</span>
+                </div>
+            </div>
+            <nav class="page-switch label" aria-label="Pages">
+                <a href="home.html">HOME</a>
+                <a href="chat.html">CHAT</a>
+                <a href="scratch.html">SCRATCH</a>
+                <a href="files.html">FILES</a>
+                <a href="triggers.html">TRIGGERS</a>
+                <a href="skills.html" aria-current="page">SKILLS</a>
+                <a href="agents.html">CLOSURE B</a>
+            </nav>
+            <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
+        </header>
+
+        <div class="home-grid">
+            <div class="home-main">
+                <section class="panel accent cut" aria-labelledby="proposalsHeading" id="proposalsPanel">
+                    <div class="panel-heading label">
+                        <span id="proposalsHeading">WAITING FOR YOU</span>
+                        <span class="panel-heading-note mono" id="proposalsNote">loading…</span>
+                    </div>
+                    <div class="skill-proposal-list" id="proposalList"></div>
+                </section>
+
+                <section class="panel cut" aria-labelledby="skillsHeading">
+                    <div class="panel-heading label">
+                        <span id="skillsHeading">HER SKILLS</span>
+                        <span class="panel-heading-note mono" id="skillsNote">loading…</span>
+                    </div>
+                    <div class="trigger-toolbar">
+                        <button type="button" class="send cut-small label" id="newSkillButton">NEW SKILL</button>
+                    </div>
+                    <div class="trigger-list" id="skillList" role="list"><span class="readout-empty">loading…</span></div>
+                </section>
+
+                <section class="panel cut" id="editorPanel" aria-labelledby="editorHeading" hidden>
+                    <div class="panel-heading label">
+                        <span id="editorHeading">NEW SKILL</span>
+                        <span class="panel-heading-note mono" id="editorNote"></span>
+                    </div>
+                    <div class="trigger-form">
+                        <label class="trigger-field">
+                            <span class="setting-key mono">NAME</span>
+                            <input type="text" class="memory-search mono" id="nameInput" maxlength="48" placeholder="e.g. rimworld-xml-patches" spellcheck="false">
+                            <span class="trigger-help">Lowercase letters, digits and dashes, named for a kind of task.</span>
+                        </label>
+                        <label class="trigger-field">
+                            <span class="setting-key mono">WHEN TO USE IT</span>
+                            <input type="text" class="memory-search" id="descriptionInput" maxlength="200" placeholder="one line: what kind of task this is for">
+                        </label>
+                        <label class="trigger-field">
+                            <span class="setting-key mono">THE GUIDE</span>
+                            <textarea class="script-text skill-text mono" id="contentInput" spellcheck="false" placeholder="Rules, steps and pitfalls, in markdown."></textarea>
+                        </label>
+                        <p class="trigger-help" id="filesNote" hidden></p>
+                        <div class="trigger-toolbar">
+                            <button type="button" class="send cut-small label" id="saveButton">SAVE</button>
+                            <button type="button" class="turn-action" id="closeButton">CLOSE</button>
+                            <button type="button" class="turn-action danger" id="archiveButton">ARCHIVE</button>
+                        </div>
+                        <p class="bench-note mono" id="editorMessage" hidden></p>
+                    </div>
+                </section>
+            </div>
+
+            <div class="home-side">
+                <section class="panel cut" aria-labelledby="reviewHeading">
+                    <div class="panel-heading label">
+                        <span id="reviewHeading">BACKGROUND REVIEW</span>
+                    </div>
+                    <dl class="engine-status mono" id="reviewStatus"><dt>…</dt><dd></dd></dl>
+                    <div class="trigger-toolbar">
+                        <button type="button" class="turn-action" id="reviewButton" title="Look over recent chats now instead of waiting for you to be quiet for a while">REVIEW NOW</button>
+                    </div>
+                    <p class="trigger-help">When you've been quiet for a while, she looks back over recent work with tools in it, or where you corrected her, and proposes new skills or changes to existing ones. Nothing changes until you accept it here.</p>
+                </section>
+
+                <section class="panel cut" aria-labelledby="aboutHeading">
+                    <div class="panel-heading label">
+                        <span id="aboutHeading">HOW SHE USES THEM</span>
+                        <span class="panel-heading-note mono">Data/skills</span>
+                    </div>
+                    <p class="trigger-help">Her system prompt lists every skill's name and one-line description. Before a task one covers, she reads it with <code>skill_view</code> and follows it. In a chat she can write or update a skill with <code>skill_manage</code>; you approve that on the usual card. Archived skills move to <code>Data/skills/.archive</code> and are never deleted.</p>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <script src="rhodes-common.js"></script>
+    <script src="skills.js"></script>
+</body>
+</html>

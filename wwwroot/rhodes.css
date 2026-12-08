@@ -771,6 +771,20 @@ details.worked {
         display: block;
     }
 
+.sent-image {
+    align-self: flex-start;
+    display: block;
+    margin: 6px 0 0;
+    max-width: 100%;
+}
+
+    .sent-image img {
+        display: block;
+        max-width: min(100%, 520px);
+        max-height: 360px;
+        border: 1px solid var(--line);
+    }
+
 .sent-file {
     align-self: flex-start;
     display: inline-flex;

@@ -29,6 +29,7 @@
                 <a href="scratch.html">SCRATCH</a>
                 <a href="files.html">FILES</a>
                 <a href="triggers.html">TRIGGERS</a>
+                <a href="skills.html">SKILLS</a>
                 <a href="agents.html">CLOSURE B</a>
             </nav>
             <span class="model-chip mono" id="modelChip" data-state="checking" role="status">RHODES · CHECKING</span>
@@ -285,9 +286,14 @@
             </div>
             <div class="proposal-bar">
                 <button type="button" class="turn-action" id="reviewButton" title="She reads her memories in batches and proposes merges, archives, retypes and deletes for you to accept or reject">ASK CLOSURE TO REVIEW</button>
+                <button type="button" class="turn-action" id="tidyButton" title="She merges duplicates, archives outdated memories and fixes types herself, right now (the memory tidy trigger does this on its schedule). Every change can be undone below.">TIDY NOW</button>
                 <span class="mono bench-meta" id="reviewStatus"></span>
             </div>
             <div class="proposal-list" id="proposalList"></div>
+            <details class="tidy-changes" id="tidyChanges" hidden>
+                <summary class="label">TIDY CHANGES <span class="mono bench-meta" id="tidyChangesNote"></span></summary>
+                <div class="tidy-change-list" id="tidyChangeList"></div>
+            </details>
             <div class="type-tabs" id="typeTabs" role="tablist" aria-label="Memory types"></div>
             <div class="memory-toolbar">
                 <input type="search" class="memory-search" id="memorySearch" placeholder="search memories and tags" aria-label="Search memories">

@@ -30,7 +30,7 @@ async function fetchJson(url, options) {
 }
 
 function describeSchedule(trigger) {
-    if (trigger.kind === 'schedule' && trigger.settings.time) return 'daily at ' + trigger.settings.time;
+    if (['schedule', 'journal', 'memory_tidy'].includes(trigger.kind) && trigger.settings.time) return 'daily at ' + trigger.settings.time;
     return trigger.intervalMinutes % 60 === 0 && trigger.intervalMinutes >= 60 ? 'every ' + trigger.intervalMinutes / 60 + ' h' : 'every ' + trigger.intervalMinutes + ' min';
 }
 
@@ -184,9 +184,14 @@ function readSettings() {
     return settings;
 }
 
+// The memory tidy does its own work when it fires: no action to pick and no prompt for Closure.
+const kindsWithoutAction = new Set(['memory_tidy']);
+
 function updatePromptVisibility() {
-    document.getElementById('promptField').hidden = document.getElementById('actionSelect').value !== 'wake';
-    document.getElementById('wakeButton').hidden = editingTriggerId === null || document.getElementById('actionSelect').value !== 'wake';
+    const hasAction = !kindsWithoutAction.has(kindSelect.value);
+    document.getElementById('actionSelect').closest('.trigger-field').hidden = !hasAction;
+    document.getElementById('promptField').hidden = !hasAction || document.getElementById('actionSelect').value !== 'wake';
+    document.getElementById('wakeButton').hidden = !hasAction || editingTriggerId === null || document.getElementById('actionSelect').value !== 'wake';
 }
 
 function openEditor(trigger) {
@@ -282,6 +287,7 @@ kindSelect.addEventListener('change', () => {
     buildSettingsFields(kindSelect.value, null);
     const kind = kindsByName.get(kindSelect.value);
     if (kind) document.getElementById('intervalInput').value = kind.defaultIntervalMinutes;
+    updatePromptVisibility();
 });
 document.getElementById('actionSelect').addEventListener('change', updatePromptVisibility);
 document.getElementById('newTriggerButton').addEventListener('click', () => openEditor(null));

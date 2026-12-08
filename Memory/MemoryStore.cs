@@ -80,6 +80,22 @@ namespace Rhodes.Core.Memory
         /// The memory was moved to the trash.
         /// </summary>
         public const string Forget = "forget";
+
+        /// <summary>
+        /// The memory tidy merged this memory and others into a new one; the old ones were archived. One change is logged per
+        /// old memory, all with the same NewMemoryId, and undoing any of them undoes the whole merge.
+        /// </summary>
+        public const string Merge = "merge";
+
+        /// <summary>
+        /// The memory tidy archived the memory as outdated: still searchable, never injected.
+        /// </summary>
+        public const string Archive = "archive";
+
+        /// <summary>
+        /// The memory tidy changed the memory's type. NewContent holds the new type.
+        /// </summary>
+        public const string Retype = "retype";
     }
 
     /// <summary>
@@ -314,6 +330,73 @@ namespace Rhodes.Core.Memory
         }
 
         /// <summary>
+        /// Merges memories into one new memory in a single transaction: the new one points at the first old one through
+        /// supersedes, the old ones are archived, and each is logged so UNDO brings them all back.
+        /// Throws MemoryChangeException when one of them isn't a current memory any more.
+        /// </summary>
+        public IReadOnlyList<MemoryChange> MergeWithHistory(IReadOnlyList<string> memoryIds, string content, string type, string reason, string changedBy)
+        {
+            lock (databaseLock)
+            {
+                var oldMemories = memoryIds.Select(GetLiveMemory).ToList();
+                var oldNeedsReview = memoryIds.Select(GetNeedsReview).ToList();
+                var mergedTags = oldMemories.SelectMany(memory => memory.Tags).Distinct().ToList();
+
+                using var transaction = connection.BeginTransaction();
+                var newMemoryId = InsertMemory(transaction, content, type, mergedTags, 1.0, changedBy, memoryIds[0]);
+                var storedNewContent = ReadContent(transaction, newMemoryId);
+                var changeIds = new List<long>();
+                for (var memoryIndex = 0; memoryIndex < oldMemories.Count; memoryIndex++)
+                {
+                    Execute(transaction, "UPDATE closure_memory_meta SET type = 'archive', needs_review = 0 WHERE memory_id = $id;", ("$id", oldMemories[memoryIndex].Id));
+                    changeIds.Add(InsertChange(transaction, MemoryChangeKinds.Merge, oldMemories[memoryIndex], oldNeedsReview[memoryIndex], newMemoryId, storedNewContent, reason, changedBy));
+                }
+
+                transaction.Commit();
+                return changeIds.Select(changeId => GetChange(changeId)!).ToList();
+            }
+        }
+
+        /// <summary>
+        /// Archives a current memory (outdated, or contradicted by a newer one) and logs it so UNDO restores its type.
+        /// </summary>
+        public MemoryChange ArchiveWithHistory(string memoryId, string reason, string changedBy)
+        {
+            lock (databaseLock)
+            {
+                var oldMemory = GetLiveMemory(memoryId);
+                var oldNeedsReview = GetNeedsReview(memoryId);
+                using var transaction = connection.BeginTransaction();
+                Execute(transaction, "UPDATE closure_memory_meta SET type = 'archive', needs_review = 0 WHERE memory_id = $id;", ("$id", memoryId));
+                var changeId = InsertChange(transaction, MemoryChangeKinds.Archive, oldMemory, oldNeedsReview, null, null, reason, changedBy);
+                transaction.Commit();
+                return GetChange(changeId)!;
+            }
+        }
+
+        /// <summary>
+        /// Gives a current memory another type and logs it so UNDO restores the old one.
+        /// </summary>
+        public MemoryChange RetypeWithHistory(string memoryId, string newType, string reason, string changedBy)
+        {
+            if (!MemoryTypes.All.Contains(newType) || newType == MemoryTypes.Archive)
+            {
+                throw new MemoryChangeException($"\"{newType}\" isn't a type a memory can be given here.");
+            }
+
+            lock (databaseLock)
+            {
+                var oldMemory = GetLiveMemory(memoryId);
+                var oldNeedsReview = GetNeedsReview(memoryId);
+                using var transaction = connection.BeginTransaction();
+                Execute(transaction, "UPDATE closure_memory_meta SET type = $type, needs_review = 0 WHERE memory_id = $id;", ("$type", newType), ("$id", memoryId));
+                var changeId = InsertChange(transaction, MemoryChangeKinds.Retype, oldMemory, oldNeedsReview, null, newType, reason, changedBy);
+                transaction.Commit();
+                return GetChange(changeId)!;
+            }
+        }
+
+        /// <summary>
         /// Puts things back the way they were before a change. An update can only be undone while its new memory
         /// is still current: if that one was changed again, the later change has to be undone first.
         /// </summary>
@@ -325,6 +408,12 @@ namespace Rhodes.Core.Memory
                 if (change.UndoneAt is not null)
                 {
                     throw new MemoryChangeException("That change was already undone.");
+                }
+
+                if (change.Kind is MemoryChangeKinds.Archive or MemoryChangeKinds.Retype or MemoryChangeKinds.Merge)
+                {
+                    UndoTidyChange(change);
+                    return GetChange(changeId)!;
                 }
 
                 if (change.NewMemoryId is not null)
@@ -366,6 +455,53 @@ namespace Rhodes.Core.Memory
                 transaction.Commit();
                 return GetChange(changeId)!;
             }
+        }
+
+        /// <summary>
+        /// Undoes one of the memory tidy's changes: an archive or retype gets its old type back; a merge deletes the merged
+        /// memory and brings every memory that went into it back. The caller holds databaseLock.
+        /// </summary>
+        private void UndoTidyChange(MemoryChange change)
+        {
+            var changesToUndo = new List<MemoryChange> { change };
+            if (change.Kind == MemoryChangeKinds.Merge)
+            {
+                if (change.NewMemoryId is null || !GetByIds([change.NewMemoryId]).Any(memory => memory.Type != MemoryTypes.Archive))
+                {
+                    throw new MemoryChangeException("The merged memory was changed again since. Undo the later change first.");
+                }
+
+                using var siblingCommand = CreateCommand(null, "SELECT " + ChangeColumns + " FROM closure_memory_changes WHERE kind = $kind AND new_memory_id = $newMemoryId AND undone_at IS NULL;",
+                    ("$kind", MemoryChangeKinds.Merge),
+                    ("$newMemoryId", change.NewMemoryId));
+                changesToUndo = ReadAllChanges(siblingCommand);
+            }
+
+            if (changesToUndo.Any(changeToUndo => GetByIds([changeToUndo.MemoryId]).Count == 0))
+            {
+                throw new MemoryChangeException("A memory this change touched was deleted since, so there's nothing to go back to.");
+            }
+
+            // Read before the transaction: a command outside it can't run while it's open.
+            var oldNeedsReviewByChange = changesToUndo.ToDictionary(changeToUndo => changeToUndo.Id, changeToUndo => ReadOldNeedsReview(changeToUndo.Id));
+            using var transaction = connection.BeginTransaction();
+            if (change.Kind == MemoryChangeKinds.Merge)
+            {
+                DeleteEverywhere(transaction, change.NewMemoryId!);
+            }
+
+            foreach (var changeToUndo in changesToUndo)
+            {
+                Execute(transaction, "UPDATE closure_memory_meta SET type = $type, needs_review = $needsReview WHERE memory_id = $id;",
+                    ("$type", changeToUndo.OldType),
+                    ("$needsReview", oldNeedsReviewByChange[changeToUndo.Id] ? 1 : 0),
+                    ("$id", changeToUndo.MemoryId));
+                Execute(transaction, "UPDATE closure_memory_changes SET undone_at = $now WHERE id = $id;",
+                    ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    ("$id", changeToUndo.Id));
+            }
+
+            transaction.Commit();
         }
 
         /// <summary>

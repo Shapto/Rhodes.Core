@@ -703,3 +703,34 @@ public sealed class ScheduleCheck : ITriggerCheck
         return TimeOnly.TryParseExact(trigger.GetSetting("time"), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var timeOfDay) ? new DateTimeOffset(now.Date + timeOfDay.ToTimeSpan(), now.Offset) : null;
     }
 }
+
+/// <summary>
+/// The memory tidy: on its schedule, Closure goes through her memories and merges duplicates, archives what's outdated and
+/// fixes wrong types herself, without asking (each change can be undone on the memory panel). Deletes wait for Shapto unless
+/// the setting allows them. The check itself only says it's time; TriggerService runs the tidy (MemoryReviewer.TidyAsync)
+/// and leaves a card with what changed.
+/// </summary>
+public sealed class MemoryTidyCheck : ITriggerCheck
+{
+    public const string MemoryTidyKind = "memory_tidy";
+
+    public string Kind => MemoryTidyKind;
+
+    public string Title => "memory tidy: Closure cleans up her memory";
+
+    public string Description => "She merges duplicate memories, archives outdated ones and fixes wrong types on her own; you can undo any change on the memory panel. Fires every interval, or once a day after the time below. A card says what she changed.";
+
+    public int DefaultIntervalMinutes => 1440;
+
+    public IReadOnlyList<TriggerField> Fields =>
+    [
+        new("time", "Daily at (HH:mm)", "text", "", "Optional. When set, the interval is ignored and it runs once a day after this time."),
+        new("maximum_changes", "Most changes per run", "number", "20", "She stops after this many merges, archives and retypes."),
+        new("deletes", "Deleting false memories", "select", "ask", "ask: deletes wait for you on the memory panel. auto: she deletes them herself (they go to the trash, and UNDO brings them back).", ["ask", "auto"]),
+    ];
+
+    public Task<TriggerCheckResult> RunAsync(TriggerDefinition trigger, CancellationToken cancellationToken)
+    {
+        return Task.FromResult(TriggerCheckResult.Bad("time to tidy her memory", null, isEvent: true));
+    }
+}

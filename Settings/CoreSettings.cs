@@ -53,6 +53,9 @@ public sealed class CoreSettings
         new(CompactionSettings.TargetSettingKey, "Compaction shrinks to (%)", SettingKinds.Number,
             "How far compaction shrinks the chat. Higher keeps more word for word, lower leaves more room for the next turn. Always at least 10 below the start.",
             Live: true, "50", Minimum: 20),
+        new(ReasoningReplay.SettingKey, "Keep her earlier reasoning", SettingKinds.Boolean,
+            "Send her thinking from earlier turns back to the model (and ask the template to keep it: preserve_thinking). She keeps the reasons behind earlier steps and the cache stays warm between turns; the chat fills up faster, so compaction comes sooner. Models whose template doesn't support it simply ignore it.",
+            Live: true, "true"),
         new("Chat:MaximumThinkingCharacters", "Thinking limit (characters)", SettingKinds.Number,
             "How much reasoning one step may write before it's cut off (Code thinking always gets at least 36000).",
             Live: false, "24000", Minimum: 1000),
@@ -221,6 +224,9 @@ public sealed class CoreSettings
             case CompactionSettings.StartSettingKey:
             case CompactionSettings.TargetSettingKey:
                 compactionSettings.Set(settingKey, settingText);
+                break;
+            case ReasoningReplay.SettingKey:
+                ReasoningReplay.Set(settingText);
                 break;
             case ModelManager.ContextSettingKey:
                 modelManager.FallbackContextTokens = (int)double.Parse(settingText, CultureInfo.InvariantCulture);

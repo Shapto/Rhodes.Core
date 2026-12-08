@@ -343,8 +343,20 @@ function formatBytes(bytes) {
     return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
 }
 
-// A file she sent: a download card in her reply.
+const previewableImagePattern = /\.(png|jpe?g|gif|webp|bmp)$/i;
+
+// A file she sent: a download card in her reply. An image also shows as a picture above its card.
 function addSentFileCard(closureMessage, sentFile, beforeElement) {
+    if (previewableImagePattern.test(sentFile.fileName)) {
+        const previewLink = beforeElement ? createElementBefore(beforeElement, 'a', 'sent-image') : addElement(closureMessage.bodyElement, 'a', 'sent-image');
+        previewLink.href = '/outbox/' + encodeURIComponent(sentFile.id) + '?inline=true';
+        previewLink.target = '_blank';
+        previewLink.rel = 'noopener';
+        const previewImage = addElement(previewLink, 'img', null);
+        previewImage.src = previewLink.href;
+        previewImage.loading = 'lazy';
+        previewImage.alt = sentFile.fileName;
+    }
     const cardElement = beforeElement ? createElementBefore(beforeElement, 'a', 'sent-file') : addElement(closureMessage.bodyElement, 'a', 'sent-file');
     cardElement.href = '/outbox/' + encodeURIComponent(sentFile.id);
     cardElement.download = sentFile.fileName;

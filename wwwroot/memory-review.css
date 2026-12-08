@@ -72,3 +72,28 @@
 .proposal-memory-text {
     overflow-wrap: anywhere;
 }
+
+.tidy-changes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+    .tidy-changes summary {
+        cursor: pointer;
+        color: var(--text-muted);
+        letter-spacing: 0.08em;
+    }
+
+.tidy-change-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+    max-height: 420px;
+    overflow-y: auto;
+}
+
+.tidy-change.undone {
+    opacity: 0.5;
+}

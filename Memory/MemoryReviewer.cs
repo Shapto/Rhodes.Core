@@ -21,6 +21,31 @@ namespace Rhodes.Core.Memory
     public sealed record ProposalDecision(string Decision);
 
     /// <summary>
+    /// What one memory tidy did. DeletesProposed are deletes left for Shapto on the memory panel; Skipped is true when it
+    /// didn't run because a review or another tidy already was.
+    /// </summary>
+    public sealed record MemoryTidyResult(int Merged, int Archived, int Retyped, int Deleted, int DeletesProposed, int Batches, bool Skipped = false)
+    {
+        public int Changes => Merged + Archived + Retyped + Deleted;
+
+        public string Describe()
+        {
+            if (Skipped)
+            {
+                return "skipped: a memory review was already running";
+            }
+
+            var parts = new List<string>();
+            if (Merged > 0) parts.Add($"merged {Merged}");
+            if (Archived > 0) parts.Add($"archived {Archived}");
+            if (Retyped > 0) parts.Add($"retyped {Retyped}");
+            if (Deleted > 0) parts.Add($"deleted {Deleted}");
+            if (DeletesProposed > 0) parts.Add($"{DeletesProposed} delete{(DeletesProposed == 1 ? "" : "s")} waiting for you on the memory panel");
+            return parts.Count == 0 ? $"nothing to tidy ({Batches} batch{(Batches == 1 ? "" : "es")} read)" : string.Join(", ", parts);
+        }
+    }
+
+    /// <summary>
     /// The cleanup review the design doc asks for: Closure reads her memories in batches and proposes merges for duplicates,
     /// archives for what's outdated or contradicted by something newer, retypes, and (rarely) deletes for what's false.
     /// Proposals wait on the dashboard for Shapto; accepting one applies it, with merges recorded through supersedes.
@@ -49,6 +74,32 @@ namespace Rhodes.Core.Memory
               {"kind": "delete", "ids": ["id6"], "reason": "false: ..."}
             ]}
             """;
+
+        private const string TidyInstructions = """
+            You tidy the long-term memories of Closure, an AI who works with Shapto (they/them). Your changes are applied right away,
+            without Shapto checking them first (he can undo them), so only change what you're sure about:
+            - merge: two or more memories say the same thing, or one is a fuller version of another. Write one combined full sentence that
+              keeps every detail from all of them; where they disagree, keep what the newer one says.
+            - archive: a memory is outdated: replaced or contradicted by a newer memory in the list (archive the older one), or about
+              something that's clearly over. Archived memories stay searchable, they just stop being brought up.
+            - retype: the type is clearly wrong. Types: fact, preference, project, event, persona.
+            - delete: only when a memory is plainly false. When unsure, archive instead.
+            Don't rewrite memories that are fine, and don't merge memories that are only about the same topic but say different things.
+            An empty list is a good answer when nothing needs tidying. Give each change a short reason.
+
+            Reply with only JSON, no other text:
+            {"proposals": [
+              {"kind": "merge", "ids": ["id1", "id2"], "content": "the combined sentence", "type": "project", "reason": "same fact saved twice"},
+              {"kind": "archive", "ids": ["id3"], "reason": "contradicted by id4, which is newer"},
+              {"kind": "retype", "ids": ["id5"], "type": "preference", "reason": "it's how Shapto wants code written"},
+              {"kind": "delete", "ids": ["id6"], "reason": "false: ..."}
+            ]}
+            """;
+
+        /// <summary>
+        /// What the memory tidy's changes are logged as, so the memory panel can list them with their UNDO buttons.
+        /// </summary>
+        public const string TidyChangedBy = "tidy";
 
         private readonly SqliteConnection connection;
         private readonly object databaseLock = new();
@@ -128,6 +179,112 @@ namespace Rhodes.Core.Memory
             return true;
         }
 
+        /// <summary>
+        /// The memory tidy (the "memory tidy" trigger): the same batches as the review, but merges, archives and retypes are
+        /// applied at once, logged with changedBy "tidy" so each can be undone. Deletes are applied only with applyDeletes;
+        /// otherwise they become proposals for Shapto. At most maximumChanges changes per run, and a memory is changed at
+        /// most once per run. Runs on endpoint (haven's engine) when given, else on the laptop between Shapto's messages.
+        /// </summary>
+        public async Task<MemoryTidyResult> TidyAsync(int maximumChanges, bool applyDeletes, Engines.EngineEndpoint? endpoint, CancellationToken cancellationToken)
+        {
+            if (Interlocked.CompareExchange(ref running, 1, 0) != 0)
+            {
+                return new MemoryTidyResult(0, 0, 0, 0, 0, 0, Skipped: true);
+            }
+
+            int merged = 0, archived = 0, retyped = 0, deleted = 0, deletesProposed = 0, batchesRead = 0;
+            try
+            {
+                lastError = null;
+                var alreadyProposed = ListProposals("open").SelectMany(proposal => proposal.MemoryIds).ToHashSet();
+                var touchedIds = new HashSet<string>();
+                var batches = memoryStore.ListForReview()
+                    .Where(memory => !alreadyProposed.Contains(memory.Id))
+                    .Chunk(BatchSize)
+                    .ToList();
+                for (var batchIndex = 0; batchIndex < batches.Count && merged + archived + retyped + deleted < maximumChanges; batchIndex++)
+                {
+                    progress = $"tidying · batch {batchIndex + 1} of {batches.Count}";
+                    if (endpoint is null)
+                    {
+                        await WaitForQuietModelAsync(cancellationToken);
+                    }
+
+                    var batch = batches[batchIndex].Where(memory => !touchedIds.Contains(memory.Id)).ToList();
+                    batchesRead++;
+                    foreach (var (kind, memoryIds, newContent, newType, reason) in await AskForChangesAsync(batch, TidyInstructions, endpoint, cancellationToken))
+                    {
+                        if (merged + archived + retyped + deleted >= maximumChanges || memoryIds.Any(touchedIds.Contains))
+                        {
+                            continue;
+                        }
+
+                        var shownReason = reason.Length == 0 ? "memory tidy" : reason;
+                        try
+                        {
+                            switch (kind)
+                            {
+                                case "merge":
+                                    memoryStore.MergeWithHistory(memoryIds, newContent!, newType!, shownReason, TidyChangedBy);
+                                    merged++;
+                                    break;
+                                case "archive":
+                                    foreach (var memoryId in memoryIds)
+                                    {
+                                        memoryStore.ArchiveWithHistory(memoryId, shownReason, TidyChangedBy);
+                                    }
+
+                                    archived += memoryIds.Count;
+                                    break;
+                                case "retype":
+                                    memoryStore.RetypeWithHistory(memoryIds[0], newType!, shownReason, TidyChangedBy);
+                                    retyped++;
+                                    break;
+                                case "delete" when applyDeletes:
+                                    foreach (var memoryId in memoryIds)
+                                    {
+                                        memoryStore.ForgetWithHistory(memoryId, shownReason, TidyChangedBy);
+                                    }
+
+                                    deleted += memoryIds.Count;
+                                    break;
+                                case "delete":
+                                    AddProposal(kind, memoryIds, null, null, shownReason);
+                                    deletesProposed++;
+                                    break;
+                            }
+
+                            touchedIds.UnionWith(memoryIds);
+                        }
+                        catch (MemoryChangeException exception)
+                        {
+                            logger.LogInformation("Memory tidy: skipped a {Kind} ({Reason})", kind, exception.Message);
+                        }
+                    }
+                }
+
+                if (endpoint is null)
+                {
+                    await heartbeatRunner.WarmUpLatestChatAsync(cancellationToken);
+                }
+
+                var result = new MemoryTidyResult(merged, archived, retyped, deleted, deletesProposed, batchesRead);
+                logger.LogInformation("Memory tidy: {Result}", result.Describe());
+                return result;
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                lastError = exception.Message;
+                throw;
+            }
+            finally
+            {
+                lastRunAt = DateTimeOffset.Now;
+                progress = "";
+                Volatile.Write(ref running, 0);
+            }
+        }
+
         private async Task RunAsync(CancellationToken cancellationToken)
         {
             // Memories already named by an open proposal wait for Shapto's decision before being reviewed again.
@@ -162,6 +319,28 @@ namespace Rhodes.Core.Memory
 
         private async Task ReviewBatchAsync(IReadOnlyList<MemoryRecord> batch, CancellationToken cancellationToken)
         {
+            var saved = 0;
+            foreach (var (kind, memoryIds, newContent, newType, reason) in (await AskForChangesAsync(batch, Instructions, null, cancellationToken)).Take(MaximumProposalsPerBatch))
+            {
+                AddProposal(kind, memoryIds, kind == "merge" ? newContent : null, kind is "merge" or "retype" ? newType : null, reason);
+                saved++;
+            }
+
+            logger.LogInformation("Memory review: {Saved} proposals from a batch of {Count}", saved, batch.Count);
+        }
+
+        /// <summary>
+        /// Shows the model one batch with the given instructions and returns the valid changes it asks for: known kinds,
+        /// only ids from this batch, a merge with at least two memories and a sensible combined text, a real type.
+        /// </summary>
+        private async Task<List<(string Kind, List<string> MemoryIds, string? NewContent, string? NewType, string Reason)>> AskForChangesAsync(IReadOnlyList<MemoryRecord> batch, string instructions, Engines.EngineEndpoint? endpoint, CancellationToken cancellationToken)
+        {
+            var changes = new List<(string Kind, List<string> MemoryIds, string? NewContent, string? NewType, string Reason)>();
+            if (batch.Count == 0)
+            {
+                return changes;
+            }
+
             var listing = new StringBuilder();
             foreach (var memory in batch)
             {
@@ -170,14 +349,13 @@ namespace Rhodes.Core.Memory
 
             var requestMessages = new JsonArray
             {
-                new JsonObject { ["role"] = "system", ["content"] = Instructions },
+                new JsonObject { ["role"] = "system", ["content"] = instructions },
                 new JsonObject { ["role"] = "user", ["content"] = "Memories to review:\n" + listing },
             };
-            var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
+            var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken, endpoint: endpoint, restartFromScratchOnCrash: true);
             var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
             var batchIds = batch.Select(memory => memory.Id).ToHashSet();
-            var saved = 0;
-            foreach (var proposalNode in ReadProposalNodes(answer).Take(MaximumProposalsPerBatch))
+            foreach (var proposalNode in ReadProposalNodes(answer))
             {
                 var kind = GetString(proposalNode["kind"])?.ToLowerInvariant() ?? "";
                 var memoryIds = (proposalNode["ids"] as JsonArray ?? [])
@@ -195,16 +373,13 @@ namespace Rhodes.Core.Memory
                     "retype" => memoryIds.Count == 1 && newType is not null && MemoryTypes.All.Contains(newType) && newType != MemoryTypes.Archive,
                     _ => true,
                 };
-                if (!isValid)
+                if (isValid)
                 {
-                    continue;
+                    changes.Add((kind, memoryIds, newContent, newType, reason));
                 }
-
-                AddProposal(kind, memoryIds, kind == "merge" ? newContent : null, kind is "merge" or "retype" ? newType : null, reason);
-                saved++;
             }
 
-            logger.LogInformation("Memory review: {Saved} proposals from a batch of {Count}", saved, batch.Count);
+            return changes;
         }
 
         /// <summary>

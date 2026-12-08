@@ -144,12 +144,19 @@ namespace Rhodes.Core.Tools
                 throw new ToolArgumentException($"There's no file \"{shownPath}\". Use list_files to see what's there.");
             }
 
+            if (ViewImageTool.IsImageFile(filePath))
+            {
+                throw new ToolArgumentException($"{shownPath} is an image, not text. Look at it with view_image (path \"{shownPath}\"); don't guess what's in it.");
+            }
+
             if (new FileInfo(filePath).Length > MaximumFileBytes)
             {
                 throw new ToolArgumentException($"{shownPath} is over 5 MB, too big to read here.");
             }
 
-            var lines = DocumentStore.SplitLines(await File.ReadAllTextAsync(filePath, cancellationToken));
+            var fileText = await File.ReadAllTextAsync(filePath, cancellationToken);
+            FileReadLedger.Record(filePath, fileText);
+            var lines = DocumentStore.SplitLines(fileText);
             var startLine = ToolArguments.GetOptionalInteger(arguments, "start_line", 1, 1, int.MaxValue);
             var lineCount = ToolArguments.GetOptionalInteger(arguments, "line_count", DefaultLineCount, 1, MaximumLineCount);
             if (startLine > lines.Length)

@@ -147,6 +147,43 @@ public static class VideoReader
         }
     }
 
+    /// <summary>
+    /// An image file (png, jpg, webp, bmp, gif, tiff…) as a JPEG a vision model can take, its longest side at most
+    /// maximumSide pixels. crop, when given, is a region in fractions of the image (0–1): only that part is kept, and a small
+    /// part is scaled up to maximumSide so fine text stays readable. Returns the JPEG and the original size.
+    /// </summary>
+    public static async Task<(byte[] JpegBytes, int OriginalWidth, int OriginalHeight)> ExtractImageAsync(string imagePath, (double X, double Y, double Width, double Height)? crop, int maximumSide, CancellationToken cancellationToken)
+    {
+        var (probeExitCode, probeOutput, probeErrors) = await RunAsync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", imagePath], ProbeTimeout, cancellationToken);
+        var sizeParts = probeOutput.Trim().Split('\n')[0].Split('x');
+        if (probeExitCode != 0 || sizeParts.Length != 2 || !int.TryParse(sizeParts[0], out var originalWidth) || !int.TryParse(sizeParts[1], out var originalHeight))
+        {
+            throw new VideoReadException($"ffprobe couldn't read it as an image: {LastLine(probeErrors)}");
+        }
+
+        var side = maximumSide.ToString(CultureInfo.InvariantCulture);
+        // Whole images only ever shrink; a crop is scaled to fit maximumSide either way, so a small region gets bigger.
+        var filters = crop is { } cropRegion
+            ? string.Create(CultureInfo.InvariantCulture, $"crop=iw*{cropRegion.Width:0.####}:ih*{cropRegion.Height:0.####}:iw*{cropRegion.X:0.####}:ih*{cropRegion.Y:0.####},scale=w={side}:h={side}:force_original_aspect_ratio=decrease:force_divisible_by=2")
+            : $"scale=w='min({side},iw)':h='min({side},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+        var temporaryFolder = Directory.CreateTempSubdirectory("rhodes-image-").FullName;
+        try
+        {
+            var outputPath = Path.Combine(temporaryFolder, "image.jpg");
+            var (exitCode, _, errors) = await RunAsync("ffmpeg", ["-v", "error", "-i", imagePath, "-frames:v", "1", "-vf", filters + ",format=yuvj420p", "-q:v", "3", "-y", outputPath], FrameTimeout, cancellationToken);
+            if (exitCode != 0 || !File.Exists(outputPath))
+            {
+                throw new VideoReadException($"ffmpeg couldn't convert it: {LastLine(errors)}");
+            }
+
+            return (await File.ReadAllBytesAsync(outputPath, cancellationToken), originalWidth, originalHeight);
+        }
+        finally
+        {
+            Directory.Delete(temporaryFolder, recursive: true);
+        }
+    }
+
     private static async Task<(int? ExitCode, string Output, string Errors)> RunAsync(string program, IEnumerable<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var startInfo = new ProcessStartInfo(program)

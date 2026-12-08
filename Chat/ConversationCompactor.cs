@@ -68,6 +68,12 @@ public sealed class ConversationCompactor
             // Stage 1: collapse old tool results. Cheap, no model call.
             ChatLoop.BuildRequestMessages(systemPrompt, conversation);
             var charactersBeforeCollapse = conversation.LastRequestCharacters;
+            // Reads a later read or write made out of date are dropped first: no loss, and no stale copy of a file left beside the new one.
+            foreach (var supersededIndex in ChatLoop.MarkSupersededReads(conversation))
+            {
+                conversationStore.SaveMessage(conversation, supersededIndex);
+            }
+
             // Never lower: a long turn may already have collapsed further than this (ChatLoop.CollapseOlderToolResults).
             conversation.ToolResultsCollapsedBefore = Math.Max(conversation.ToolResultsCollapsedBefore, keepFromIndex);
             ChatLoop.BuildRequestMessages(systemPrompt, conversation);
@@ -125,7 +131,8 @@ public sealed class ConversationCompactor
                         throw new InvalidOperationException("The model returned an empty summary.");
                     }
 
-                    conversation.Summary = summaryText;
+                    // Her todo list survives the summary word for word, so a long task keeps its plan.
+                    conversation.Summary = summaryText.TrimEnd() + Tools.TodoLists.DescribeForSummary(conversation.Id);
                     conversation.SummaryCoversThrough = keepFromIndex;
                     ChatLoop.BuildRequestMessages(systemPrompt, conversation);
                     estimatedTokens = (int)(conversation.LastRequestCharacters * tokensPerCharacter);
@@ -190,7 +197,8 @@ public sealed class ConversationCompactor
 
     /// <summary>
     /// Rough size of a range of messages as the model currently sees them.
-    /// Collapsed tool results count as their short placeholder; Rhodes-only fields like reasoning don't count.
+    /// Collapsed tool results count as their short placeholder, superseded reads as their note. Her reasoning counts only
+    /// when it's sent back to the model (ReasoningReplay) and its turn's tool results aren't collapsed.
     /// </summary>
     private static int MeasureCharacters(Conversation conversation, int fromIndex, int toIndex)
     {
@@ -199,7 +207,12 @@ public sealed class ConversationCompactor
         {
             var message = conversation.Messages[index];
             var isCollapsedToolResult = index < conversation.ToolResultsCollapsedBefore && GetString(message["role"]) == "tool";
-            var contentCharacters = GetString(message["content"])?.Length ?? 0;
+            var contentCharacters = (GetString(message["rhodes_superseded"]) ?? GetString(message["content"]))?.Length ?? 0;
+            if (ReasoningReplay.Enabled && index >= conversation.ToolResultsCollapsedBefore)
+            {
+                contentCharacters += GetString(message["rhodes_reasoning"])?.Length ?? 0;
+            }
+
             var toolCallCharacters = message["tool_calls"]?.ToJsonString().Length ?? 0;
             totalCharacters += isCollapsedToolResult ? CollapsedToolResultCharacters : contentCharacters + toolCallCharacters + MessageOverheadCharacters;
         }

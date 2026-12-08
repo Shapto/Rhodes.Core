@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Rhodes.Core.Chat;
 using Rhodes.Core.Engines;
 using Rhodes.Core.Heartbeat;
+using Rhodes.Core.Memory;
 
 namespace Rhodes.Core.Triggers;
 
@@ -36,6 +37,7 @@ public sealed class TriggerService : BackgroundService
     private readonly IReadOnlyDictionary<string, ITriggerCheck> checksByKind;
     private readonly HeartbeatRunner heartbeatRunner;
     private readonly HeartbeatStore heartbeatStore;
+    private readonly Memory.MemoryReviewer memoryReviewer;
     private readonly HelperEngine helperEngine;
     private readonly ActivityTracker activityTracker;
     private readonly ModelStatusMonitor modelStatusMonitor;
@@ -51,8 +53,9 @@ public sealed class TriggerService : BackgroundService
     private string? runningWakeName;
     private string? runningWakeEngine;
 
-    public TriggerService(TriggerStore triggerStore, IEnumerable<ITriggerCheck> triggerChecks, HeartbeatRunner heartbeatRunner, HeartbeatStore heartbeatStore, HelperEngine helperEngine, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, IConfiguration configuration, ILogger<TriggerService> logger)
+    public TriggerService(TriggerStore triggerStore, IEnumerable<ITriggerCheck> triggerChecks, HeartbeatRunner heartbeatRunner, HeartbeatStore heartbeatStore, HelperEngine helperEngine, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, Memory.MemoryReviewer memoryReviewer, IConfiguration configuration, ILogger<TriggerService> logger)
     {
+        this.memoryReviewer = memoryReviewer;
         this.triggerStore = triggerStore;
         checksByKind = triggerChecks.ToDictionary(triggerCheck => triggerCheck.Kind);
         this.heartbeatRunner = heartbeatRunner;
@@ -245,7 +248,7 @@ public sealed class TriggerService : BackgroundService
             return true;
         }
 
-        var isScheduled = trigger.Kind is "schedule" or JournalCheck.JournalKind;
+        var isScheduled = IsScheduledKind(trigger.Kind);
         if (isScheduled && ScheduleCheck.GetTodaysTime(trigger, now) is { } todaysTime)
         {
             return now >= todaysTime && lastCheckedAt < todaysTime;
@@ -265,7 +268,7 @@ public sealed class TriggerService : BackgroundService
         {
             result = TriggerCheckResult.Failed($"unknown kind \"{trigger.Kind}\"", trigger.Cursor);
         }
-        else if (trigger.Kind is "schedule" or JournalCheck.JournalKind && trigger.LastCheckedAt is null)
+        else if (IsScheduledKind(trigger.Kind) && trigger.LastCheckedAt is null)
         {
             // A new schedule starts counting from now instead of firing the moment it's saved.
             result = TriggerCheckResult.Ok("waiting for its first scheduled time", null);
@@ -291,6 +294,14 @@ public sealed class TriggerService : BackgroundService
 
         // State-like findings (a full disk) fire when they turn bad; event-like ones (new log lines, a push) every time.
         var fired = result.State == TriggerStates.Bad && (result.IsEvent || trigger.LastState != TriggerStates.Bad);
+        if (fired && trigger.Kind == MemoryTidyCheck.MemoryTidyKind)
+        {
+            // The tidy is its own work, not a wake: it runs in the background and reports with a card.
+            var tidyRunId = triggerStore.RecordCheck(trigger, DateTimeOffset.Now, result, fired, TriggerRunOutcomes.Running);
+            StartMemoryTidy(trigger, tidyRunId);
+            return new TriggerCheckReport(trigger.Id, trigger.Name, result.State, result.Text, fired, TriggerRunOutcomes.Running);
+        }
+
         var outcome = !fired ? TriggerRunOutcomes.None : trigger.Action switch
         {
             TriggerActions.Card => TriggerRunOutcomes.Card,
@@ -315,6 +326,103 @@ public sealed class TriggerService : BackgroundService
         }
 
         return new TriggerCheckReport(trigger.Id, trigger.Name, result.State, result.Text, fired, outcome);
+    }
+
+    /// <summary>
+    /// Kinds that fire on a schedule (an interval, or daily after a set time) rather than on something they found.
+    /// </summary>
+    private static bool IsScheduledKind(string kind) => kind is "schedule" or JournalCheck.JournalKind or MemoryTidyCheck.MemoryTidyKind;
+
+    /// <summary>
+    /// Runs the memory tidy in the background: on haven's engine when it's up and free, else on the laptop between Shapto's
+    /// messages (MemoryReviewer waits for a quiet model there). Records how it went and leaves a card in the brief.
+    /// </summary>
+    private void StartMemoryTidy(TriggerDefinition trigger, long runId)
+    {
+        var maximumChanges = (int)Math.Clamp(trigger.GetNumberSetting("maximum_changes", 20), 1, 200);
+        var applyDeletes = trigger.GetSetting("deletes", "ask") == "auto";
+        _ = Task.Run(async () =>
+        {
+            var engineName = "laptop";
+            try
+            {
+                var havenEndpoint = await helperEngine.GetIfAvailableAsync(CancellationToken.None);
+                var usesHaven = havenEndpoint is not null && await helperEngine.HavenLock.WaitAsync(0);
+                MemoryTidyResult tidyResult;
+                try
+                {
+                    engineName = usesHaven ? havenEndpoint!.Name : "laptop";
+                    RecordTidyOutcome(TriggerRunOutcomes.Running);
+                    tidyResult = await memoryReviewer.TidyAsync(maximumChanges, applyDeletes, usesHaven ? havenEndpoint : null, CancellationToken.None);
+                }
+                finally
+                {
+                    if (usesHaven)
+                    {
+                        helperEngine.HavenLock.Release();
+                    }
+                }
+
+                RecordTidyOutcome(TriggerRunOutcomes.Done);
+                if (!tidyResult.Skipped && (tidyResult.Changes > 0 || tidyResult.DeletesProposed > 0))
+                {
+                    heartbeatStore.AddBriefCard(null, "memory tidy", char.ToUpperInvariant(tidyResult.Describe()[0]) + tidyResult.Describe()[1..] + ". Every change can be undone on the memory panel (TIDY CHANGES).");
+                }
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "Trigger {TriggerName}: the memory tidy failed", trigger.Name);
+                RecordTidyOutcome(TriggerRunOutcomes.Failed);
+            }
+
+            // A tidy started from the memory panel without a trigger has no run to record.
+            void RecordTidyOutcome(string outcome)
+            {
+                if (runId != 0)
+                {
+                    triggerStore.SetRunOutcome(runId, outcome, engineName);
+                }
+            }
+        });
+    }
+
+    /// <summary>
+    /// The memory panel's TIDY NOW: runs the memory tidy right away with the memory tidy trigger's settings (or the defaults
+    /// when there's no such trigger). Returns false when a review or tidy is already running.
+    /// </summary>
+    public bool RunMemoryTidyNow()
+    {
+        if (memoryReviewer.GetStatus().Running)
+        {
+            return false;
+        }
+
+        var tidyTrigger = triggerStore.List().FirstOrDefault(trigger => trigger.Kind == MemoryTidyCheck.MemoryTidyKind)
+            ?? new TriggerDefinition(0, "memory tidy", true, MemoryTidyCheck.MemoryTidyKind, new JsonObject(), 1440, false, TriggerActions.Log, "", DateTimeOffset.Now, null, null, null, null, null);
+        var runId = tidyTrigger.Id == 0 ? 0 : triggerStore.AddManualRun(tidyTrigger, "(Shapto started the memory tidy from the memory panel.)");
+        StartMemoryTidy(tidyTrigger, runId);
+        return true;
+    }
+
+    /// <summary>
+    /// Adds the memory tidy trigger once, on the first start after it existed, so it runs without being set up by hand.
+    /// A marker file remembers that, so deleting the trigger on the page keeps it deleted.
+    /// </summary>
+    public static void AddMemoryTidyOnce(TriggerStore triggerStore, string scriptsFolder)
+    {
+        var markerPath = Path.Combine(scriptsFolder, ".memory-tidy-added");
+        if (File.Exists(markerPath))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(scriptsFolder);
+        if (!triggerStore.List().Any(trigger => trigger.Kind == MemoryTidyCheck.MemoryTidyKind))
+        {
+            triggerStore.Create(new TriggerInput("memory tidy", true, MemoryTidyCheck.MemoryTidyKind, new JsonObject { ["time"] = "", ["maximum_changes"] = "20", ["deletes"] = "ask" }, 1440, false, TriggerActions.Log, ""));
+        }
+
+        File.WriteAllText(markerPath, "The memory tidy trigger was added once; delete this file to have it added again.\n");
     }
 
     /// <summary>

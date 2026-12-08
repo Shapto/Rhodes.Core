@@ -48,16 +48,18 @@ public static class SystemPrompt
         return (await File.ReadAllTextAsync(knownCodeStylePath, cancellationToken)).Trim();
     }
 
+    /// <summary>
+    /// Her skills, whose list ends the system prompt (see SkillStore.BuildIndex). Set at startup; null leaves the list out.
+    /// </summary>
+    public static global::Rhodes.Core.Skills.SkillStore? SkillLibrary { get; set; }
+
     public static async Task<string> LoadAsync(string personaPath, CancellationToken cancellationToken)
     {
         var persona = await File.ReadAllTextAsync(personaPath, cancellationToken);
         var codeStylePath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(personaPath))!, CodeStyleFileName);
-        if (!File.Exists(codeStylePath))
-        {
-            return persona;
-        }
-
-        var codeStyle = (await File.ReadAllTextAsync(codeStylePath, cancellationToken)).Trim();
-        return codeStyle.Length == 0 ? persona : persona.TrimEnd() + "\n\n" + codeStyle;
+        var codeStyle = File.Exists(codeStylePath) ? (await File.ReadAllTextAsync(codeStylePath, cancellationToken)).Trim() : "";
+        var prompt = codeStyle.Length == 0 ? persona : persona.TrimEnd() + "\n\n" + codeStyle;
+        var skillIndex = SkillLibrary?.BuildIndex() ?? "";
+        return skillIndex.Length == 0 ? prompt : prompt.TrimEnd() + "\n\n" + skillIndex;
     }
 }

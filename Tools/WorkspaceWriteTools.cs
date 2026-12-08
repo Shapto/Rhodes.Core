@@ -45,6 +45,12 @@ namespace Rhodes.Core.Tools
                 return null;
             }
 
+            // A replace that would overwrite unseen changes is refused in ExecuteAsync; there's nothing to approve.
+            if (FileReadLedger.DescribeStaleOverwrite(filePath, workspaceFolder.ToRelative(filePath)) is not null)
+            {
+                return null;
+            }
+
             var existingText = File.Exists(filePath) ? File.ReadAllText(filePath) : null;
             var projectKey = workspaceFolder.ProjectKey(filePath);
             return new ApprovalRequest(ApprovalCategories.Write, (existingText is null ? "Create " : "Replace ") + workspaceFolder.ToRelative(filePath), TextDiff.Describe(existingText, content), projectKey, "writes in " + projectKey);
@@ -65,11 +71,19 @@ namespace Rhodes.Core.Tools
                 throw new ToolArgumentException("That path is a folder. Give a file name inside it.");
             }
 
+            if (FileReadLedger.DescribeStaleOverwrite(filePath, workspaceFolder.ToRelative(filePath)) is { } staleReason)
+            {
+                throw new ToolArgumentException(staleReason);
+            }
+
             var existed = File.Exists(filePath);
             Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
             await File.WriteAllTextAsync(filePath, content, new UTF8Encoding(false), cancellationToken);
+            FileReadLedger.Record(filePath, content);
             var lineCount = content.Split('\n').Length;
-            return $"{(existed ? "Replaced" : "Created")} {workspaceFolder.ToRelative(filePath)} ({lineCount} lines).";
+            var shownPath = workspaceFolder.ToRelative(filePath);
+            var syntaxProblem = await SyntaxChecker.CheckAsync(filePath, cancellationToken);
+            return $"{(existed ? "Replaced" : "Created")} {shownPath} ({lineCount} lines)." + SyntaxChecker.DescribeProblem(syntaxProblem, shownPath);
         }
 
         private (string? FilePath, string? Content) TryRead(JsonElement arguments)
@@ -101,8 +115,9 @@ namespace Rhodes.Core.Tools
         public string Name => "edit_file";
 
         public string Description =>
-            "Change part of a file in your workspace: old_text (copied exactly, including indentation, and appearing only once) " +
-            "is replaced by new_text. Read the file first. Shapto approves each edit.";
+            "Change part of a file in your workspace: old_text (copied from read_file without the line numbers, appearing only once) " +
+            "is replaced by new_text. Read the file first. Small slips in old_text (trailing spaces, indentation, curly quotes, copied " +
+            "line numbers) are forgiven; if it's still not found you get the closest lines to copy. Shapto approves each edit.";
 
         public JsonObject ParametersSchema => new()
         {
@@ -112,6 +127,7 @@ namespace Rhodes.Core.Tools
                 ["path"] = new JsonObject { ["type"] = "string", ["description"] = "The file to change, relative to the workspace root exactly as list_files shows it, e.g. \"roman-test/roman.py\". Never a full path or one starting with Data\\workspace." },
                 ["old_text"] = new JsonObject { ["type"] = "string", ["description"] = "The exact text to replace; include a line or two around it so it's unique." },
                 ["new_text"] = new JsonObject { ["type"] = "string", ["description"] = "What goes there instead. Empty to delete old_text." },
+                ["near_line"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["description"] = "Optional: the line number where old_text starts, when the same text appears more than once." },
             },
             ["required"] = new JsonArray("path", "old_text", "new_text"),
         };
@@ -120,7 +136,13 @@ namespace Rhodes.Core.Tools
         {
             try
             {
-                var (filePath, oldText, newFileText, _, _) = PrepareEdit(arguments);
+                var (filePath, oldText, newFileText, _, _, strategy) = PrepareEdit(arguments);
+                if (strategy == AlreadyAppliedStrategy)
+                {
+                    // Nothing would change, so there's nothing to approve.
+                    return null;
+                }
+
                 var projectKey = workspaceFolder.ProjectKey(filePath);
                 return new ApprovalRequest(ApprovalCategories.Write, "Edit " + workspaceFolder.ToRelative(filePath), TextDiff.Describe(oldText, newFileText), projectKey, "writes in " + projectKey);
             }
@@ -133,9 +155,19 @@ namespace Rhodes.Core.Tools
 
         public async Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)
         {
-            var (filePath, _, newFileText, changeStartIndex, newTextLength) = PrepareEdit(arguments);
+            var (filePath, _, newFileText, changeStartIndex, newTextLength, strategy) = PrepareEdit(arguments);
+            var shownPath = workspaceFolder.ToRelative(filePath);
+            if (strategy == AlreadyAppliedStrategy)
+            {
+                FileReadLedger.Record(filePath, newFileText);
+                return $"Nothing changed: old_text isn't in {shownPath}, but new_text already is, so this edit was already made. Don't repeat it. That part reads:\n" + DescribeChangedLines(newFileText, changeStartIndex, newTextLength);
+            }
+
             await File.WriteAllTextAsync(filePath, newFileText, new UTF8Encoding(false), cancellationToken);
-            return $"Edited {workspaceFolder.ToRelative(filePath)}. The changed part now reads:\n" + DescribeChangedLines(newFileText, changeStartIndex, newTextLength);
+            FileReadLedger.Record(filePath, newFileText);
+            var matchNote = strategy == "exact" ? "" : $" (old_text matched with {strategy}: check the result)";
+            var syntaxProblem = await SyntaxChecker.CheckAsync(filePath, cancellationToken);
+            return $"Edited {shownPath}{matchNote}. The changed part now reads:\n" + DescribeChangedLines(newFileText, changeStartIndex, newTextLength) + SyntaxChecker.DescribeProblem(syntaxProblem, shownPath);
         }
 
         /// <summary>
@@ -158,11 +190,14 @@ namespace Rhodes.Core.Tools
             return builder.ToString();
         }
 
+        private const string AlreadyAppliedStrategy = "already applied";
+
         /// <summary>
-        /// The file, its current text and its text after the edit. Line endings are matched to the file's own,
-        /// so a Windows file keeps its \r\n even when she writes \n.
+        /// The file, its current text and its text after the edit, where the change starts and how long the new text is, and
+        /// how old_text was found (see TextMatcher). Line endings are matched to the file's own, so a Windows file keeps its
+        /// \r\n even when she writes \n.
         /// </summary>
-        private (string FilePath, string OldFileText, string NewFileText, int ChangeStartIndex, int NewTextLength) PrepareEdit(JsonElement arguments)
+        private (string FilePath, string OldFileText, string NewFileText, int ChangeStartIndex, int NewTextLength, string Strategy) PrepareEdit(JsonElement arguments)
         {
             var filePath = workspaceFolder.Resolve(ToolArguments.GetRequiredString(arguments, "path"));
             if (!File.Exists(filePath))
@@ -182,18 +217,15 @@ namespace Rhodes.Core.Tools
                 throw new ToolArgumentException("\"old_text\" can't be empty. Copy the exact text you want to replace from read_file.");
             }
 
-            var firstIndex = fileText.IndexOf(oldText, StringComparison.Ordinal);
-            if (firstIndex < 0)
+            int? nearLine = arguments.ValueKind == JsonValueKind.Object && arguments.TryGetProperty("near_line", out var nearLineElement) && nearLineElement.ValueKind == JsonValueKind.Number && nearLineElement.TryGetInt32(out var nearLineValue) ? nearLineValue : null;
+            var match = TextMatcher.Find(fileText, oldText, newText, nearLine, workspaceFolder.ToRelative(filePath));
+            if (match.AlreadyApplied)
             {
-                throw new ToolArgumentException("old_text isn't in the file exactly as written (check spaces and indentation). read_file the part again and copy it.");
+                return (filePath, fileText, fileText, match.Start, match.Length, AlreadyAppliedStrategy);
             }
 
-            if (fileText.IndexOf(oldText, firstIndex + oldText.Length, StringComparison.Ordinal) >= 0)
-            {
-                throw new ToolArgumentException("old_text appears more than once. Include a line or two around it so it's unique.");
-            }
-
-            return (filePath, fileText, fileText[..firstIndex] + newText + fileText[(firstIndex + oldText.Length)..], firstIndex, newText.Length);
+            var newFileText = fileText[..match.Start] + match.Replacement + fileText[(match.Start + match.Length)..];
+            return (filePath, fileText, newFileText, match.Start, match.Replacement.Length, match.Strategy);
         }
     }
 

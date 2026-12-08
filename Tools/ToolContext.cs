@@ -14,6 +14,18 @@
 
         private static readonly AsyncLocal<HashSet<string>?> readMemoryIds = new();
 
+        private static readonly AsyncLocal<HashSet<string>?> viewedSkillNames = new();
+
+        /// <summary>
+        /// Skills skill_view showed her in this turn. skill_manage only changes a skill she has read this turn, so an update is
+        /// built on its current text, not on a copy further up the chat. Null outside her own chat turn.
+        /// </summary>
+        public static HashSet<string>? ViewedSkillNames
+        {
+            get => viewedSkillNames.Value;
+            set => viewedSkillNames.Value = value;
+        }
+
         /// <summary>
         /// Ids of the memories search_memory showed her in this turn. update_memory and forget_memory only take these,
         /// like Claude's if_version: she can't change a memory she hasn't actually looked at this turn.

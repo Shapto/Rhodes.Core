@@ -209,6 +209,14 @@ public sealed class LmStudioClient
                 requestBody["reasoning_budget_message"] = ThinkingBudgetMessage;
             }
         }
+        if (ReasoningReplay.Enabled)
+        {
+            // Qwen4's template drops thinking from earlier turns unless told to keep it (see ReasoningReplay).
+            var templateArguments = requestBody["chat_template_kwargs"] as JsonObject ?? new JsonObject();
+            templateArguments["preserve_thinking"] = true;
+            requestBody["chat_template_kwargs"] = templateArguments;
+        }
+
         // While the prompt is read nothing streams, so the chat page would only say "waiting…". Both engines can tell
         // how far along they are: llama-server in the stream itself (return_progress), RustingStrata in its log.
         var emitEvent = ToolContext.EmitEvent;
