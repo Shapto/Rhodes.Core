@@ -6,14 +6,13 @@ using Rhodes.Core.Memory;
 namespace Rhodes.Core.Chat;
 
 /// <summary>
-/// Shrinks what the model sees once a chat passes 70% of the context: first collapses old tool results,
-/// then, if still above 40% and enough would be folded in, folds everything before the last turns into a running summary.
+/// Shrinks what the model sees once a chat passes the start share of the context (CompactionSettings, 70% by default):
+/// first collapses old tool results, then, if still above the target share (50% by default) and enough would be folded in,
+/// folds everything before the last turns into a running summary.
 /// Afterwards it warms llama-server's cache with the new prompt. The full chat in rhodes.db is never changed.
 /// </summary>
 public sealed class ConversationCompactor
 {
-    private const double StartFraction = 0.7;
-    private const double TargetFraction = 0.4;
     private const double MinimumFoldFraction = 0.1;
     private const int RecentTurnsKept = 6;
     private const int MaximumTranscriptCharacters = 120_000;
@@ -27,13 +26,17 @@ public sealed class ConversationCompactor
     private readonly string personaPath;
     private readonly ModelManager modelManager;
     private readonly ILogger<ConversationCompactor> logger;
+    private readonly CompactionSettings compactionSettings;
 
+    private double StartFraction => compactionSettings.StartFraction;
+    private double TargetFraction => compactionSettings.TargetFraction;
     private int contextTokens => modelManager.ContextTokens;
     private readonly ChatTitler chatTitler;
     private readonly MemoryExtractor memoryExtractor;
 
-    public ConversationCompactor(LmStudioClient lmStudioClient, ChatLoop chatLoop, ChatTitler chatTitler, MemoryExtractor memoryExtractor, ConversationStore conversationStore, string personaPath, ModelManager modelManager, ILogger<ConversationCompactor> logger)
+    public ConversationCompactor(LmStudioClient lmStudioClient, ChatLoop chatLoop, ChatTitler chatTitler, MemoryExtractor memoryExtractor, ConversationStore conversationStore, string personaPath, ModelManager modelManager, CompactionSettings compactionSettings, ILogger<ConversationCompactor> logger)
     {
+        this.compactionSettings = compactionSettings;
         this.memoryExtractor = memoryExtractor;
         this.lmStudioClient = lmStudioClient;
         this.chatLoop = chatLoop;
@@ -65,7 +68,8 @@ public sealed class ConversationCompactor
             // Stage 1: collapse old tool results. Cheap, no model call.
             ChatLoop.BuildRequestMessages(systemPrompt, conversation);
             var charactersBeforeCollapse = conversation.LastRequestCharacters;
-            conversation.ToolResultsCollapsedBefore = keepFromIndex;
+            // Never lower: a long turn may already have collapsed further than this (ChatLoop.CollapseOlderToolResults).
+            conversation.ToolResultsCollapsedBefore = Math.Max(conversation.ToolResultsCollapsedBefore, keepFromIndex);
             ChatLoop.BuildRequestMessages(systemPrompt, conversation);
             var collapsedAnything = conversation.LastRequestCharacters < charactersBeforeCollapse;
             var estimatedTokens = (int)(conversation.LastRequestCharacters * tokensPerCharacter);
@@ -75,7 +79,7 @@ public sealed class ConversationCompactor
             var latestTurnStart = conversation.Messages.FindLastIndex(message => GetString(message["role"]) == "user");
             if (estimatedTokens > contextTokens * TargetFraction && latestTurnStart > conversation.ToolResultsCollapsedBefore)
             {
-                conversation.ToolResultsCollapsedBefore = latestTurnStart;
+                conversation.ToolResultsCollapsedBefore = Math.Max(conversation.ToolResultsCollapsedBefore, latestTurnStart);
                 ChatLoop.BuildRequestMessages(systemPrompt, conversation);
                 collapsedAnything = conversation.LastRequestCharacters < charactersBeforeCollapse;
                 estimatedTokens = (int)(conversation.LastRequestCharacters * tokensPerCharacter);

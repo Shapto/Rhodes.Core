@@ -7,6 +7,18 @@ namespace Rhodes.Core.Tools
     /// </summary>
     public static class ToolArguments
     {
+        /// <summary>
+        /// The note older Rhodes builds put in place of long arguments in her history. A model that copies it
+        /// writes the note as the file, so an argument that is just this note is refused.
+        /// </summary>
+        public static void RejectHistoryPlaceholder(string? value, string argumentName)
+        {
+            if (value is { Length: < 400 } && value.Contains("left out here to save space", StringComparison.Ordinal))
+            {
+                throw new ToolArgumentException($"\"{argumentName}\" is the history placeholder, not real text. Write the actual {argumentName} in full.");
+            }
+        }
+
         public static string GetRequiredString(JsonElement arguments, string name)
         {
             var value = GetOptionalString(arguments, name);

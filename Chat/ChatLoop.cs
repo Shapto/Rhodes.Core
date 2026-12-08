@@ -32,6 +32,13 @@ public sealed partial class ChatLoop
 
     // Compaction only runs between turns, so a long tool run is cut short here before it can overflow the context mid-turn.
     private const double ToolRunContextLimit = 0.75;
+    // Inside one long turn, older tool results (this turn's included) are collapsed from here on, so she can keep
+    // working instead of losing her tools at ToolRunContextLimit. The newest few stay whole.
+    private const double InTurnCollapseFraction = 0.65;
+    private const int InTurnToolResultsKeptWhole = 6;
+    // Each collapse changes the prompt early on, and a hybrid model then re-reads everything after its last checkpoint.
+    // So a collapse only happens when it frees at least this share of the context, never one tool result at a time.
+    private const double InTurnMinimumSavedFraction = 0.08;
     private const int AutoInjectCount = 3;
     private const double AutoInjectMinimumSimilarity = 0.5;
     private const int AutoInjectMaximumCharacters = 1500;
@@ -293,7 +300,26 @@ public sealed partial class ChatLoop
                 var requestMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, ImageResolver);
 
                 // The request about to go out, in tokens: its size in characters at the previous call's tokens-per-character.
-                var estimatedRequestTokens = previousRequestCharacters > 0 && previousPromptTokens is { } knownPromptTokens ? (double)conversation.LastRequestCharacters * knownPromptTokens / previousRequestCharacters : 0;
+                var estimatedRequestTokens = EstimateRequestTokens(conversation, previousRequestCharacters, previousPromptTokens);
+                var collapsedBeforeAttempt = conversation.ToolResultsCollapsedBefore;
+                if (estimatedRequestTokens > contextTokens * InTurnCollapseFraction && CollapseOlderToolResults(conversation))
+                {
+                    var collapsedMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, ImageResolver);
+                    var collapsedEstimate = EstimateRequestTokens(conversation, previousRequestCharacters, previousPromptTokens);
+                    if (estimatedRequestTokens - collapsedEstimate >= contextTokens * InTurnMinimumSavedFraction)
+                    {
+                        logger.LogInformation("Chat {ConversationId}: collapsed older tool results mid-turn, about {EstimatedTokens} -> {CollapsedEstimate} tokens", conversation.Id, (int)estimatedRequestTokens, (int)collapsedEstimate);
+                        requestMessages = collapsedMessages;
+                        estimatedRequestTokens = collapsedEstimate;
+                    }
+                    else
+                    {
+                        // Too little to be worth a re-read of the chat: undo it and wait until more has piled up.
+                        conversation.ToolResultsCollapsedBefore = collapsedBeforeAttempt;
+                        requestMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, ImageResolver);
+                    }
+                }
+
                 var contextNearlyFull = estimatedRequestTokens > contextTokens * ToolRunContextLimit;
                 if (estimatedRequestTokens > contextTokens * FirstStepContextLimit)
                 {
@@ -1540,7 +1566,7 @@ public sealed partial class ChatLoop
                 requestMessage.Remove(privateKey);
             }
 
-            if (requestMessage["tool_calls"] is JsonArray requestToolCalls && !isCurrentTurn)
+            if (requestMessage["tool_calls"] is JsonArray requestToolCalls && (!isCurrentTurn || index < conversation.ToolResultsCollapsedBefore))
             {
                 ShortenBigArguments(requestToolCalls);
             }
@@ -1636,9 +1662,45 @@ public sealed partial class ChatLoop
     }
 
     /// <summary>
+    /// The request about to go out, in tokens: its size in characters at the previous call's tokens-per-character.
+    /// Zero before the first call, when there's nothing to scale by.
+    /// </summary>
+    private static double EstimateRequestTokens(Conversation conversation, int previousRequestCharacters, int? previousPromptTokens)
+    {
+        return previousRequestCharacters > 0 && previousPromptTokens is { } knownPromptTokens ? (double)conversation.LastRequestCharacters * knownPromptTokens / previousRequestCharacters : 0;
+    }
+
+    /// <summary>
+    /// Collapses every tool result she can still see except the newest few, this turn's included, the same way
+    /// compaction collapses earlier turns'. Their calls lose their long arguments too. Returns false when there's nothing more to collapse.
+    /// </summary>
+    private static bool CollapseOlderToolResults(Conversation conversation)
+    {
+        var toolResultIndexes = conversation.Messages
+            .Select((message, index) => (Message: message, Index: index))
+            .Where(entry => entry.Index >= conversation.SummaryCoversThrough && GetString(entry.Message["role"]) == "tool")
+            .Select(entry => entry.Index)
+            .ToList();
+        if (toolResultIndexes.Count <= InTurnToolResultsKeptWhole)
+        {
+            return false;
+        }
+
+        var firstKeptIndex = toolResultIndexes[^InTurnToolResultsKeptWhole];
+        if (firstKeptIndex <= conversation.ToolResultsCollapsedBefore)
+        {
+            return false;
+        }
+
+        conversation.ToolResultsCollapsedBefore = firstKeptIndex;
+        return true;
+    }
+
+    /// <summary>
     /// A call that wrote a whole file carries the file in its arguments, which would stay in her context for good.
-    /// Once the call has run, the file holds that text, so long string arguments are cut to a short note.
-    /// Every call in the history has already run by the time a request is built.
+    /// Once the call has run, long string arguments are removed from the call entirely. They are not replaced with a note:
+    /// a note inside the arguments is a pattern the model copies, and it then writes the note as the file.
+    /// The tool result next to the call still says what was written. Every call in the history has already run by the time a request is built.
     /// </summary>
     internal static void ShortenBigArguments(JsonArray toolCalls)
     {
@@ -1657,13 +1719,13 @@ public sealed partial class ChatLoop
                     continue;
                 }
 
-                foreach (var (argumentName, argumentValue) in argumentsObject.ToList())
+                var longArgumentNames = argumentsObject
+                    .Where(argument => GetString(argument.Value) is { Length: > MaximumSentArgumentCharacters })
+                    .Select(argument => argument.Key)
+                    .ToList();
+                foreach (var argumentName in longArgumentNames)
                 {
-                    if (GetString(argumentValue) is { Length: > MaximumSentArgumentCharacters } longText)
-                    {
-                        var lineCount = longText.Split('\n').Length;
-                        argumentsObject[argumentName] = $"[{longText.Length:N0} characters, {lineCount} lines; left out here to save space. read_file shows the file as it is now.]";
-                    }
+                    argumentsObject.Remove(argumentName);
                 }
 
                 functionNode!["arguments"] = argumentsObject.ToJsonString();

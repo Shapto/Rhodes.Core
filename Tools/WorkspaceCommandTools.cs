@@ -71,6 +71,7 @@ namespace Rhodes.Core.Tools
         public async Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)
         {
             var commandLine = ToolArguments.GetRequiredString(arguments, "command").Trim();
+            ToolArguments.RejectHistoryPlaceholder(commandLine, "command");
             var folderPath = workspaceFolder.Resolve(ToolArguments.GetOptionalString(arguments, "folder"));
             if (!Directory.Exists(folderPath))
             {

@@ -158,6 +158,9 @@ builder.Services.AddSingleton(new ThinkingEffortSettings(
     builder.Configuration[ThinkingEffortSettings.LightSettingKey],
     builder.Configuration[ThinkingEffortSettings.FullSettingKey],
     builder.Configuration[ThinkingEffortSettings.CodeSettingKey]));
+builder.Services.AddSingleton(new CompactionSettings(
+    builder.Configuration[CompactionSettings.StartSettingKey],
+    builder.Configuration[CompactionSettings.TargetSettingKey]));
 
 // The model engines (llama.cpp, RustingStrata) from Data/engines.ini: which one runs, and starting and stopping its
 // server. The first engines.ini takes llama.cpp's address from the old LmStudio:BaseUrl setting.
@@ -183,6 +186,7 @@ builder.Services.AddSingleton(serviceProvider => new Rhodes.Core.Settings.CoreSe
     serviceProvider.GetRequiredService<ModelManager>(),
     serviceProvider.GetRequiredService<ReviewDefaults>(),
     serviceProvider.GetRequiredService<ThinkingEffortSettings>(),
+    serviceProvider.GetRequiredService<CompactionSettings>(),
     serviceProvider.GetRequiredService<ILogger<Rhodes.Core.Settings.CoreSettings>>()));
 
 builder.Services.AddSingleton(serviceProvider => new LmStudioClient(
@@ -263,6 +267,7 @@ builder.Services.AddSingleton(serviceProvider => new ConversationCompactor(
     conversationStore,
     personaPath,
     serviceProvider.GetRequiredService<ModelManager>(),
+    serviceProvider.GetRequiredService<CompactionSettings>(),
     serviceProvider.GetRequiredService<ILogger<ConversationCompactor>>()));
 
 // Memory upkeep: filing durable facts after a chat goes quiet (and before compaction), and Closure's cleanup proposals.

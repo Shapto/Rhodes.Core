@@ -403,6 +403,16 @@ public sealed class LmStudioClient
                 continue;
             }
 
+            var reasoningText = GetString(delta["reasoning_content"]) ?? GetString(delta["reasoning"]);
+            var contentText = GetString(delta["content"]);
+            var toolCallDeltas = delta["tool_calls"] as JsonArray;
+            // llama-server puts an empty {"role":"assistant","content":null} delta in every prompt_progress chunk.
+            // Only a delta that carries text or a tool call means the model has started writing.
+            if (string.IsNullOrEmpty(reasoningText) && string.IsNullOrEmpty(contentText) && toolCallDeltas is null)
+            {
+                continue;
+            }
+
             if (firstTokenSeconds is null)
             {
                 firstTokenSeconds = stopwatch.Elapsed.TotalSeconds;
@@ -410,7 +420,6 @@ public sealed class LmStudioClient
                 await progressStop.CancelAsync();
             }
 
-            var reasoningText = GetString(delta["reasoning_content"]) ?? GetString(delta["reasoning"]);
             if (!string.IsNullOrEmpty(reasoningText))
             {
                 reasoningBuilder.Append(reasoningText);
@@ -418,7 +427,6 @@ public sealed class LmStudioClient
                 keepReading = await onDelta(ReasoningDelta, reasoningText);
             }
 
-            var contentText = GetString(delta["content"]);
             if (keepReading && !string.IsNullOrEmpty(contentText))
             {
                 contentBuilder.Append(contentText);
@@ -426,7 +434,7 @@ public sealed class LmStudioClient
                 keepReading = await onDelta(ContentDelta, contentText);
             }
 
-            if (delta["tool_calls"] is JsonArray toolCallDeltas)
+            if (toolCallDeltas is not null)
             {
                 AccumulateToolCalls(toolCallParts, toolCallDeltas);
             }

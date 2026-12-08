@@ -54,6 +54,7 @@ namespace Rhodes.Core.Tools
         {
             var filePath = workspaceFolder.Resolve(ToolArguments.GetRequiredString(arguments, "path"));
             var content = ToolArguments.GetOptionalString(arguments, "content") ?? throw new ToolArgumentException("Missing \"content\": the whole file.");
+            ToolArguments.RejectHistoryPlaceholder(content, "content");
             if (content.Length > MaximumContentCharacters)
             {
                 throw new ToolArgumentException("That's over 200,000 characters. Split it into several files.");
@@ -175,6 +176,7 @@ namespace Rhodes.Core.Tools
 
             var oldText = MatchLineEndings(ToolArguments.GetOptionalString(arguments, "old_text") ?? "");
             var newText = MatchLineEndings(ToolArguments.GetOptionalString(arguments, "new_text") ?? "");
+            ToolArguments.RejectHistoryPlaceholder(newText, "new_text");
             if (oldText.Length == 0)
             {
                 throw new ToolArgumentException("\"old_text\" can't be empty. Copy the exact text you want to replace from read_file.");

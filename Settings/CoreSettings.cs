@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Rhodes.Core.Chat;
@@ -47,6 +47,12 @@ public sealed class CoreSettings
         new(ModelManager.ContextSettingKey, "Context tokens (fallback)", SettingKinds.Number,
             "Context size Closure plans with when the model's preset doesn't set ctx-size. Must match what llama-server really uses.",
             Live: true, "64000", Minimum: 4096),
+        new(CompactionSettings.StartSettingKey, "Compaction starts at (%)", SettingKinds.Number,
+            "After a turn that leaves the chat above this share of the context, old tool results are collapsed and older turns summarized. 50 to 70 (her tools stop at 75% inside a turn).",
+            Live: true, "70", Minimum: 50),
+        new(CompactionSettings.TargetSettingKey, "Compaction shrinks to (%)", SettingKinds.Number,
+            "How far compaction shrinks the chat. Higher keeps more word for word, lower leaves more room for the next turn. Always at least 10 below the start.",
+            Live: true, "50", Minimum: 20),
         new("Chat:MaximumThinkingCharacters", "Thinking limit (characters)", SettingKinds.Number,
             "How much reasoning one step may write before it's cut off (Code thinking always gets at least 36000).",
             Live: false, "24000", Minimum: 1000),
@@ -85,10 +91,12 @@ public sealed class CoreSettings
     private readonly ModelManager modelManager;
     private readonly ReviewDefaults reviewDefaults;
     private readonly ThinkingEffortSettings thinkingEffortSettings;
+    private readonly CompactionSettings compactionSettings;
     private readonly ILogger<CoreSettings> logger;
 
-    public CoreSettings(LocalSettingsFile localSettingsFile, IConfiguration startupConfiguration, ModelManager modelManager, ReviewDefaults reviewDefaults, ThinkingEffortSettings thinkingEffortSettings, ILogger<CoreSettings> logger)
+    public CoreSettings(LocalSettingsFile localSettingsFile, IConfiguration startupConfiguration, ModelManager modelManager, ReviewDefaults reviewDefaults, ThinkingEffortSettings thinkingEffortSettings, CompactionSettings compactionSettings, ILogger<CoreSettings> logger)
     {
+        this.compactionSettings = compactionSettings;
         this.thinkingEffortSettings = thinkingEffortSettings;
         this.reviewDefaults = reviewDefaults;
         this.localSettingsFile = localSettingsFile;
@@ -209,6 +217,10 @@ public sealed class CoreSettings
             case ThinkingEffortSettings.FullSettingKey:
             case ThinkingEffortSettings.CodeSettingKey:
                 thinkingEffortSettings.Set(settingKey, settingText);
+                break;
+            case CompactionSettings.StartSettingKey:
+            case CompactionSettings.TargetSettingKey:
+                compactionSettings.Set(settingKey, settingText);
                 break;
             case ModelManager.ContextSettingKey:
                 modelManager.FallbackContextTokens = (int)double.Parse(settingText, CultureInfo.InvariantCulture);
