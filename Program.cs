@@ -293,6 +293,7 @@ builder.Services.AddSingleton(serviceProvider => new ConversationCompactor(
 builder.Services.AddSingleton<MemoryExtractor>();
 builder.Services.AddHostedService<MemoryPassService>();
 builder.Services.AddSingleton<Rhodes.Core.Skills.SkillReviewService>();
+builder.Services.AddSingleton<Rhodes.Core.Skills.SkillVerifier>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<Rhodes.Core.Skills.SkillReviewService>());
 
 // New chats get their model title once Shapto goes quiet, not mid-conversation (see ChatTitlingService).
@@ -1073,6 +1074,12 @@ app.MapPost("/skills/proposals/{proposalId}", (string proposalId, Rhodes.Core.Sk
     {
         return Results.BadRequest(exception.Message);
     }
+});
+// VERIFY on a proposal: a second look against the chat it came from; the result is stored on the proposal.
+app.MapPost("/skills/proposals/{proposalId}/verify", async (string proposalId, Rhodes.Core.Skills.SkillVerifier skillVerifier, CancellationToken cancellationToken) =>
+{
+    var outcome = await skillVerifier.VerifyAsync(proposalId, cancellationToken);
+    return outcome.Verification is { } verification ? Results.Ok(verification) : Results.Problem(outcome.Problem, statusCode: outcome.StatusCode);
 });
 app.MapPost("/skills/review/run", (Rhodes.Core.Skills.SkillReviewService skillReviewService) =>
 {

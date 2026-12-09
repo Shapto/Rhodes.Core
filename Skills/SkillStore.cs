@@ -12,9 +12,21 @@ public sealed record SkillInfo(string Name, string Description, DateTimeOffset U
 
 /// <summary>
 /// A skill change waiting for Shapto: a new skill (create) or a new version of one (update), from the background review.
-/// Source says where it came from ("review of: chat title"). CurrentContent is filled in for the page.
+/// Source says where it came from ("review of: chat title"); ConversationId and the message range say exactly which stretch
+/// (older proposals have none). Verification is the last VERIFY check. CurrentContent is filled in for the page.
 /// </summary>
-public sealed record SkillProposal(string Id, string Action, string Name, string Description, string Content, string Reason, string Source, DateTimeOffset CreatedAt, string? CurrentContent = null);
+public sealed record SkillProposal(string Id, string Action, string Name, string Description, string Content, string Reason, string Source, DateTimeOffset CreatedAt, string? CurrentContent = null, string? ConversationId = null, int? FromIndex = null, int? ToIndex = null, SkillVerification? Verification = null);
+
+/// <summary>
+/// The VERIFY check of a proposal: a verdict ("looks right", "check", "wrong"), a one-line summary, the findings, the paths
+/// in the skill that don't exist on this computer, and what the check could compare against (SourceNote).
+/// </summary>
+public sealed record SkillVerification(string Verdict, string Summary, IReadOnlyList<SkillFinding> Findings, IReadOnlyList<string> MissingPaths, string SourceNote, DateTimeOffset CheckedAt);
+
+/// <summary>
+/// One finding of a VERIFY check. Kind is supported, unsupported, risky, scope or duplicate.
+/// </summary>
+public sealed record SkillFinding(string Kind, string Text);
 
 public sealed record SkillUsage(int Views, DateTimeOffset? LastViewedAt);
 
@@ -201,10 +213,10 @@ public sealed partial class SkillStore
         return builder.ToString().TrimEnd();
     }
 
-    public SkillProposal AddProposal(string action, string name, string description, string content, string reason, string source)
+    public SkillProposal AddProposal(string action, string name, string description, string content, string reason, string source, string? conversationId = null, int? fromIndex = null, int? toIndex = null)
     {
         ValidateForSave(name, description, content);
-        var proposal = new SkillProposal(Guid.NewGuid().ToString("N")[..12], action, name, description.Trim(), content.Trim(), reason.Trim(), source, DateTimeOffset.Now);
+        var proposal = new SkillProposal(Guid.NewGuid().ToString("N")[..12], action, name, description.Trim(), content.Trim(), reason.Trim(), source, DateTimeOffset.Now, null, conversationId, fromIndex, toIndex);
         lock (storeLock)
         {
             File.WriteAllText(ProposalPath(proposal.Id), JsonSerializer.Serialize(proposal, JsonSerializerOptions.Web));
@@ -226,6 +238,35 @@ public sealed partial class SkillStore
                 .OrderBy(proposal => proposal.CreatedAt)
                 .Select(proposal => proposal with { CurrentContent = File.Exists(SkillFilePath(proposal.Name)) ? ParseFrontmatter(File.ReadAllText(SkillFilePath(proposal.Name))).Content : null })
                 .ToList();
+        }
+    }
+
+    /// <summary>
+    /// One waiting proposal by id, or null when it was decided or never existed.
+    /// </summary>
+    public SkillProposal? GetProposal(string proposalId)
+    {
+        lock (storeLock)
+        {
+            return ProposalIdPattern().IsMatch(proposalId) ? ReadProposalFile(ProposalPath(proposalId)) : null;
+        }
+    }
+
+    /// <summary>
+    /// Stores a VERIFY result on a waiting proposal. False when the proposal was decided meanwhile.
+    /// </summary>
+    public bool SetVerification(string proposalId, SkillVerification verification)
+    {
+        lock (storeLock)
+        {
+            var proposalPath = ProposalPath(proposalId);
+            if (!ProposalIdPattern().IsMatch(proposalId) || ReadProposalFile(proposalPath) is not { } proposal)
+            {
+                return false;
+            }
+
+            File.WriteAllText(proposalPath, JsonSerializer.Serialize(proposal with { Verification = verification, CurrentContent = null }, JsonSerializerOptions.Web));
+            return true;
         }
     }
 

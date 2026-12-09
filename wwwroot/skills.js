@@ -61,6 +61,12 @@ function createProposalCard(proposal) {
     editButton.type = 'button';
     const rejectButton = addElement(actionsLine, 'button', 'turn-action', 'REJECT');
     rejectButton.type = 'button';
+    const verifyButton = addElement(actionsLine, 'button', 'turn-action', proposal.verification ? 'VERIFY AGAIN' : 'VERIFY');
+    verifyButton.type = 'button';
+    verifyButton.title = 'A second look: checks the skill against the chat it came from, flags risky rules and paths that don\'t exist';
+    const verificationElement = addElement(cardElement, 'div', 'skill-verification');
+    verificationElement.hidden = !proposal.verification;
+    if (proposal.verification) showVerification(verificationElement, proposal.verification);
 
     editButton.addEventListener('click', () => {
         editArea.hidden = false;
@@ -71,6 +77,7 @@ function createProposalCard(proposal) {
     });
     acceptButton.addEventListener('click', () => decideProposal(proposal, 'accept', editArea.hidden ? null : editArea.value, cardElement));
     rejectButton.addEventListener('click', () => decideProposal(proposal, 'reject', null, cardElement));
+    verifyButton.addEventListener('click', () => verifyProposal(proposal, verifyButton, verificationElement));
     return cardElement;
 }
 
@@ -90,6 +97,47 @@ async function decideProposal(proposal, decision, editedContent, cardElement) {
     cardElement.remove();
     shownProposalKey = null;
     loadSkills();
+}
+
+// ---------- VERIFY ----------
+
+const verificationKindLabels = { supported: 'BACKED UP', unsupported: 'NOT BACKED UP', risky: 'RISKY', scope: 'SCOPE', duplicate: 'OVERLAP' };
+
+function showVerification(verificationElement, verification) {
+    verificationElement.hidden = false;
+    verificationElement.replaceChildren();
+    verificationElement.dataset.verdict = verification.verdict;
+    const headLine = addElement(verificationElement, 'div', 'memory-top');
+    addElement(headLine, 'span', 'skill-verdict', verification.verdict.toUpperCase());
+    addElement(headLine, 'span', 'mono bench-meta', 'checked ' + formatAge(verification.checkedAt) + ' · ' + verification.sourceNote);
+    addElement(verificationElement, 'p', 'skill-verification-summary', verification.summary);
+    if (verification.findings.length > 0) {
+        const findingList = addElement(verificationElement, 'ul', 'skill-findings');
+        for (const finding of verification.findings) {
+            const findingItem = addElement(findingList, 'li', null);
+            findingItem.dataset.kind = finding.kind;
+            addElement(findingItem, 'span', 'skill-finding-kind mono', verificationKindLabels[finding.kind] || finding.kind.toUpperCase());
+            addElement(findingItem, 'span', null, finding.text);
+        }
+    }
+    if (verification.missingPaths.length > 0) {
+        addElement(verificationElement, 'p', 'skill-missing-paths mono', 'Not on this laptop (or on haven): ' + verification.missingPaths.join(', '));
+    }
+}
+
+async function verifyProposal(proposal, verifyButton, verificationElement) {
+    verifyButton.disabled = true;
+    verifyButton.textContent = 'CHECKING…';
+    try {
+        const verification = await fetchJson('/skills/proposals/' + encodeURIComponent(proposal.id) + '/verify', { method: 'POST' });
+        proposal.verification = verification;
+        showVerification(verificationElement, verification);
+    } catch (verifyError) {
+        await showNotice("COULDN'T CHECK IT", verifyError.message);
+    } finally {
+        verifyButton.disabled = false;
+        verifyButton.textContent = proposal.verification ? 'VERIFY AGAIN' : 'VERIFY';
+    }
 }
 
 // ---------- the skill list and editor ----------
@@ -219,7 +267,7 @@ async function loadSkills() {
     const isEditingProposal = [...proposalListElement.querySelectorAll('textarea')].some(editArea => !editArea.hidden);
     document.getElementById('proposalsNote').textContent = skillsData.proposals.length === 0 ? 'nothing waiting' : skillsData.proposals.length + ' waiting';
     document.getElementById('proposalsPanel').classList.toggle('accent', skillsData.proposals.length > 0);
-    const proposalKey = skillsData.proposals.map(proposal => proposal.id).join(',');
+    const proposalKey = skillsData.proposals.map(proposal => proposal.id + ':' + (proposal.verification ? proposal.verification.checkedAt : '')).join(',');
     if (!isEditingProposal && proposalKey !== shownProposalKey) {
         shownProposalKey = proposalKey;
         const proposalsFragment = document.createDocumentFragment();

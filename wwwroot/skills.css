@@ -86,3 +86,68 @@
         grid-template-columns: 1fr;
     }
 }
+
+/* VERIFY: the second look at a proposal, coloured by its verdict. */
+.skill-verification {
+    border-left: 3px solid var(--line-strong);
+    background: var(--panel-raised);
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.skill-verification[data-verdict="looks right"] { border-left-color: var(--accent); }
+.skill-verification[data-verdict="check"] { border-left-color: var(--warning); }
+.skill-verification[data-verdict="wrong"] { border-left-color: var(--danger); }
+
+.skill-verdict {
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--text-strong);
+}
+
+.skill-verification[data-verdict="looks right"] .skill-verdict { color: var(--accent); }
+.skill-verification[data-verdict="check"] .skill-verdict { color: var(--warning); }
+.skill-verification[data-verdict="wrong"] .skill-verdict { color: var(--danger); }
+
+.skill-verification-summary {
+    margin: 0;
+    color: var(--text-body);
+}
+
+.skill-findings {
+    margin: 0;
+    padding-left: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--text-body);
+}
+
+.skill-findings li {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+}
+
+.skill-finding-kind {
+    flex: 0 0 auto;
+    min-width: 104px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.skill-findings li[data-kind="supported"] .skill-finding-kind { color: var(--accent); }
+.skill-findings li[data-kind="unsupported"] .skill-finding-kind,
+.skill-findings li[data-kind="scope"] .skill-finding-kind,
+.skill-findings li[data-kind="duplicate"] .skill-finding-kind { color: var(--warning); }
+.skill-findings li[data-kind="risky"] .skill-finding-kind { color: var(--danger); }
+
+.skill-missing-paths {
+    margin: 0;
+    font-size: 12px;
+    color: var(--warning);
+}

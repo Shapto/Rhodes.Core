@@ -192,7 +192,7 @@ public sealed partial class SkillReviewService : BackgroundService
 
                 try
                 {
-                    skillStore.AddProposal(action, name, description, content, reason, source);
+                    skillStore.AddProposal(action, name, description, content, reason, source, conversation.Id, fromIndex, toIndex);
                     pendingNames.Add(name);
                     added++;
                 }
@@ -292,9 +292,9 @@ public sealed partial class SkillReviewService : BackgroundService
 
     /// <summary>
     /// The stretch as she'd read it back: Shapto's messages, her answers, and her tool calls with short arguments and results.
-    /// Only the newest part is kept when it's long.
+    /// Only the newest part is kept when it's long. The VERIFY check reads proposals' chats with it too.
     /// </summary>
-    private static string BuildTranscript(IReadOnlyList<JsonObject> stretch)
+    internal static string BuildTranscript(IReadOnlyList<JsonObject> stretch, int maximumCharacters = MaximumTranscriptCharacters)
     {
         var builder = new StringBuilder();
         foreach (var message in stretch)
@@ -327,7 +327,7 @@ public sealed partial class SkillReviewService : BackgroundService
         }
 
         var transcript = builder.ToString();
-        return transcript.Length > MaximumTranscriptCharacters ? "[earlier part cut]\n" + transcript[^MaximumTranscriptCharacters..] : transcript;
+        return transcript.Length > maximumCharacters ? "[earlier part cut]\n" + transcript[^maximumCharacters..] : transcript;
     }
 
     private static string Shorten(string text, int maximumCharacters)
