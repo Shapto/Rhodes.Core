@@ -271,9 +271,11 @@ builder.Services.AddSingleton<ITriggerCheck, GitRemoteCheck>();
 builder.Services.AddSingleton<ITriggerCheck, HttpCheck>();
 builder.Services.AddSingleton<ITriggerCheck>(new ScriptCheck(triggerScriptsFolder));
 builder.Services.AddSingleton<ITriggerCheck, ScheduleCheck>();
+builder.Services.AddSingleton<ITriggerCheck, OnceCheck>();
 builder.Services.AddSingleton<ITriggerCheck, JournalCheck>();
 builder.Services.AddSingleton<ITriggerCheck, MemoryTidyCheck>();
 builder.Services.AddSingleton<TriggerService>();
+builder.Services.AddSingleton<ICoreTool, ManageTriggersTool>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<TriggerService>());
 
 builder.Services.AddSingleton(serviceProvider => new ConversationCompactor(

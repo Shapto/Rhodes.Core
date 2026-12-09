@@ -675,6 +675,60 @@ public sealed class JournalCheck : ITriggerCheck
     }
 }
 
+/// <summary>
+/// Fires one time, at a set local date and time, then stays quiet. If the laptop was asleep at that time, it fires on the
+/// first check after it wakes. The cursor remembers that it fired; changing "at" on the page resets it (TriggerStore.Update).
+/// </summary>
+public sealed class OnceCheck : ITriggerCheck
+{
+    public const string OnceKind = "once";
+    public const string TimeFormat = "yyyy-MM-dd HH:mm";
+    private const string FiredCursor = "fired";
+
+    public string Kind => OnceKind;
+
+    public string Title => "once: at a set date and time";
+
+    public string Description => "Fires one time, at the date and time below (the laptop's local time), then stays quiet. If the laptop was asleep then, it fires when it wakes. Good for reminders: the note is what you get.";
+
+    public int DefaultIntervalMinutes => 1;
+
+    public IReadOnlyList<TriggerField> Fields =>
+    [
+        new("at", "At (yyyy-MM-dd HH:mm)", "text", "", "Local time, e.g. 2026-12-10 17:20."),
+        new("note", "Note", "textarea", "", "What it says when it fires: the card's text, or what Closure is told she was woken for."),
+    ];
+
+    public Task<TriggerCheckResult> RunAsync(TriggerDefinition trigger, CancellationToken cancellationToken)
+    {
+        if (trigger.Cursor == FiredCursor)
+        {
+            return Task.FromResult(TriggerCheckResult.Ok("already fired", FiredCursor));
+        }
+
+        if (ParseTime(trigger.GetSetting("at")) is not { } fireAt)
+        {
+            return Task.FromResult(TriggerCheckResult.Failed($"\"at\" isn't a time like {DateTime.Now.AddDays(1).ToString(TimeFormat, CultureInfo.InvariantCulture)}", null));
+        }
+
+        if (DateTimeOffset.Now < fireAt)
+        {
+            return Task.FromResult(TriggerCheckResult.Ok($"waiting until {fireAt.ToString(TimeFormat, CultureInfo.InvariantCulture)}", null));
+        }
+
+        var note = trigger.GetSetting("note", $"it's {fireAt.ToString(TimeFormat, CultureInfo.InvariantCulture)}: time for \"{trigger.Name}\"");
+        return Task.FromResult(TriggerCheckResult.Bad(note, FiredCursor, isEvent: true));
+    }
+
+    /// <summary>
+    /// A local "yyyy-MM-dd HH:mm" time, or null when the text isn't one.
+    /// </summary>
+    public static DateTimeOffset? ParseTime(string text)
+    {
+        return DateTime.TryParseExact(text.Trim(), TimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var localTime) ? new DateTimeOffset(localTime) : null;
+    }
+}
+
 public sealed class ScheduleCheck : ITriggerCheck
 {
     public string Kind => "schedule";
