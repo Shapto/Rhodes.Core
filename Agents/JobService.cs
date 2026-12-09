@@ -36,7 +36,7 @@ public sealed partial class JobService : BackgroundService
     private static readonly string[] ReadToolNames =
     [
         "search_memory", "search_chats", "read_chat", "search_document", "read_document", "web_search", "web_fetch",
-        "list_files", "read_file", "search_knowledge", "read_knowledge", "haven_status", "haven_containers", "skill_view",
+        "list_files", "read_file", "search_knowledge", "read_knowledge", "haven_status", "haven_containers", "skill_view", "decompile",
     ];
 
     private static readonly string[] GoalWriteToolNames = ["write_file", "edit_file", "run_command"];

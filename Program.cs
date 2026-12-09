@@ -83,6 +83,8 @@ Rhodes.Core.Media.VideoReader.TranscribeCommand = builder.Configuration["Media:T
 builder.Services.AddSingleton(new OutboxStore(Path.Combine(dataFolder, "outbox")));
 builder.Services.AddSingleton<ICoreTool, ReadVideoTool>();
 builder.Services.AddSingleton<ICoreTool, ViewImageTool>();
+// .NET DLLs (workspace, attachments, the RimWorld install, Workshop mods) decompiled with ilspycmd.
+builder.Services.AddSingleton<ICoreTool, DecompileTool>();
 builder.Services.AddSingleton<ICoreTool, CreateZipTool>();
 builder.Services.AddSingleton<ICoreTool, SendFilesTool>();
 // Attached videos can be big: up to 1 GB through the upload form (UploadStore checks the real limits per kind).

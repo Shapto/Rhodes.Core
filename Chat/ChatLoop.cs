@@ -55,6 +55,10 @@ public sealed partial class ChatLoop
     private const string EmptyAnswerNudge = "[Rhodes: you stopped without answering. Carry on with what you were doing (call the next tool), or tell Shapto what you found and what's still open.]";
     private const string RepeatedCallsNote = "[Rhodes: you made the same tool calls over and over, so your tools are off for the rest of this message. Answer now with what you found, say plainly what you were stuck on, and Shapto can tell you how to go on.]";
 
+    // How much of an earlier step's thinking goes back to the model when ReasoningReplay is on: its end, where her conclusions are.
+    // A fixed cut, so the same message always looks the same and the cache stays warm.
+    private const int MaximumReplayedReasoningCharacters = 1500;
+
     // Exact repeats (same tool, same arguments, nothing changed in between) allowed in one message before her tools are taken away.
     private const int MaximumRepeatedCalls = 3;
 
@@ -297,6 +301,8 @@ public sealed partial class ChatLoop
             // Exact repeats of calls she already made this message (see BuildRepeatedCallStep); too many and her tools are taken away.
             var repeatedCallCount = 0;
             var toolsWithdrawnForRepeats = false;
+            // One emergency shrink per turn when the server says the request doesn't fit (see IsContextOverflow).
+            var overflowRecoveryUsed = false;
             // Steps redone because the model crashed mid-reply and came back (LmStudioClient retries the rest itself).
             var crashRetries = 0;
             var currentNudge = UnfinishedActionNudge;
@@ -426,6 +432,30 @@ public sealed partial class ChatLoop
                         return true;
                     },
                     cancellationToken);
+                }
+                catch (InvalidOperationException exception) when (IsContextOverflow(exception) && !overflowRecoveryUsed && !partialTurn.HasOutput)
+                {
+                    // The server refused the request as too big for its context (the estimate was off, e.g. right after a restart).
+                    // Shrink everything before this turn the way compaction would, and send the step again once.
+                    overflowRecoveryUsed = true;
+                    var supersededIndexes = MarkSupersededReads(conversation);
+                    conversation.ToolResultsCollapsedBefore = Math.Max(conversation.ToolResultsCollapsedBefore, currentTurnStartIndex);
+                    CollapseOlderToolResults(conversation);
+                    foreach (var supersededIndex in supersededIndexes.Where(supersededIndex => supersededIndex < messageCountBeforeTurn))
+                    {
+                        conversationStore.SaveMessage(conversation, supersededIndex);
+                    }
+
+                    if (ReadOverflowPromptTokens(exception) is { } refusedPromptTokens)
+                    {
+                        previousRequestCharacters = requestCharacters;
+                        previousPromptTokens = refusedPromptTokens;
+                    }
+
+                    logger.LogWarning("Chat {ConversationId}: the request didn't fit the context ({Message}); collapsed earlier tool results and her earlier thinking, trying again", conversation.Id, exception.Message);
+                    await EmitAsync(onEvent, new ChatEvent("status", "the chat was too big for the model · shrinking it and trying again…"));
+                    stepNumber--;
+                    continue;
                 }
                 catch (LmStudioClient.ModelRestartedException exception) when (crashRetries < MaximumCrashRetriesPerTurn)
                 {
@@ -735,6 +765,20 @@ public sealed partial class ChatLoop
         private readonly object partialLock = new();
 
         public List<string>? EarlierReasoning { get; set; }
+
+        /// <summary>
+        /// Whether the step that's running has streamed anything yet.
+        /// </summary>
+        public bool HasOutput
+        {
+            get
+            {
+                lock (partialLock)
+                {
+                    return stepReasoning.Length > 0 || stepContent.Length > 0;
+                }
+            }
+        }
 
         public void StartStep()
         {
@@ -1619,8 +1663,12 @@ public sealed partial class ChatLoop
             }
 
             // Her reasoning goes back within its own turn, and on every visible message when ReasoningReplay is on.
+            // Earlier turns' thinking goes back cut to its end, so a long chat can't fill the context with old reasoning.
             var sendsReasoning = isCurrentTurn || ReasoningReplay.Enabled && index >= conversation.ToolResultsCollapsedBefore;
-            if (sendsReasoning && !string.IsNullOrEmpty(reasoningText)) requestMessage["reasoning_content"] = reasoningText;
+            if (sendsReasoning && !string.IsNullOrEmpty(reasoningText))
+            {
+                requestMessage["reasoning_content"] = isCurrentTurn || reasoningText.Length <= MaximumReplayedReasoningCharacters ? reasoningText : "[…earlier thinking cut] " + reasoningText[^MaximumReplayedReasoningCharacters..];
+            }
 
             if (index < conversation.ToolResultsCollapsedBefore && GetString(requestMessage["role"]) == "tool")
             {
@@ -1716,12 +1764,34 @@ public sealed partial class ChatLoop
 
     /// <summary>
     /// The request about to go out, in tokens: its size in characters at the previous call's tokens-per-character.
-    /// Zero before the first call, when there's nothing to scale by.
+    /// Zero before the first call, when there's nothing to scale by: characters here are JSON characters (escapes and all),
+    /// so no fixed ratio is close enough to trust. That first request just goes out, and if the server says it doesn't fit,
+    /// the turn shrinks the chat and tries again (see IsContextOverflow).
     /// </summary>
     private static double EstimateRequestTokens(Conversation conversation, int previousRequestCharacters, int? previousPromptTokens)
     {
         return previousRequestCharacters > 0 && previousPromptTokens is { } knownPromptTokens ? (double)conversation.LastRequestCharacters * knownPromptTokens / previousRequestCharacters : 0;
     }
+
+    /// <summary>
+    /// Whether the model server refused a request for not fitting its context (llama-server: exceed_context_size_error).
+    /// </summary>
+    private static bool IsContextOverflow(InvalidOperationException exception)
+    {
+        return exception.Message.StartsWith("Model server returned 400", StringComparison.Ordinal) && (exception.Message.Contains("exceed_context_size", StringComparison.Ordinal) || exception.Message.Contains("exceeds the available context", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The prompt size llama-server reports in an exceed_context_size_error, so the next estimate starts from the real ratio.
+    /// </summary>
+    private static int? ReadOverflowPromptTokens(InvalidOperationException exception)
+    {
+        var match = OverflowPromptTokensPattern().Match(exception.Message);
+        return match.Success && int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var promptTokens) ? promptTokens : null;
+    }
+
+    [GeneratedRegex("\"n_prompt_tokens\"\\s*:\\s*(\\d+)")]
+    private static partial Regex OverflowPromptTokensPattern();
 
     /// <summary>
     /// Collapses every tool result she can still see except the newest few, this turn's included, the same way

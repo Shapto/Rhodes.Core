@@ -146,7 +146,7 @@ public sealed class LmStudioClient
     /// the reply has reached onDelta it throws ModelRestartedException instead, unless restartFromScratchOnCrash says
     /// onDelta can simply see the reply again from the start.
     /// </summary>
-    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null, EngineEndpoint? endpoint = null, bool restartFromScratchOnCrash = false)
+    public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null, EngineEndpoint? endpoint = null, bool restartFromScratchOnCrash = false, Action<string>? onPromptProgress = null)
     {
         var requestBody = new JsonObject
         {
@@ -221,7 +221,8 @@ public sealed class LmStudioClient
         // how far along they are: llama-server in the stream itself (return_progress), RustingStrata in its log.
         var emitEvent = ToolContext.EmitEvent;
         var isStrata = endpoint is null && engineManager.IsStrata;
-        if (emitEvent is not null && !isStrata)
+        // Closure B's background work has no chat stream, but its activity line wants the same progress (onPromptProgress).
+        if ((emitEvent is not null || onPromptProgress is not null) && !isStrata)
         {
             requestBody["return_progress"] = true;
         }
@@ -245,7 +246,7 @@ public sealed class LmStudioClient
                 var streamState = new StreamState { RequireProperEnd = endpoint is not null || !isStrata };
                 try
                 {
-                    return await ReadCompletionAsync(request, stopwatch, onDelta, emitEvent, progressStop, endpoint?.Name, streamState, cancellationToken);
+                    return await ReadCompletionAsync(request, stopwatch, onDelta, emitEvent, progressStop, endpoint?.Name, streamState, cancellationToken, onPromptProgress);
                 }
                 catch (Exception exception) when (endpoint is null && !cancellationToken.IsCancellationRequested && LooksLikeModelCrash(exception))
                 {
@@ -354,7 +355,7 @@ public sealed class LmStudioClient
         throw new ModelUnavailableException($"the model crashed and wasn't back within {CrashWaitTime.TotalMinutes:0} min", cause);
     }
 
-    private async Task<JsonObject> ReadCompletionAsync(HttpRequestMessage request, Stopwatch stopwatch, Func<string, string, Task<bool>> onDelta, Func<ChatEvent, Task>? emitEvent, CancellationTokenSource progressStop, string? endpointName, StreamState streamState, CancellationToken cancellationToken)
+    private async Task<JsonObject> ReadCompletionAsync(HttpRequestMessage request, Stopwatch stopwatch, Func<string, string, Task<bool>> onDelta, Func<ChatEvent, Task>? emitEvent, CancellationTokenSource progressStop, string? endpointName, StreamState streamState, CancellationToken cancellationToken, Action<string>? onPromptProgress = null)
     {
         using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -398,9 +399,14 @@ public sealed class LmStudioClient
 
             usage = chunk?["usage"] ?? usage;
             timings = chunk?["timings"] ?? timings;
-            if (chunk?["prompt_progress"] is JsonObject promptProgress && emitEvent is not null && firstTokenSeconds is null)
+            if (chunk?["prompt_progress"] is JsonObject promptProgress && firstTokenSeconds is null)
             {
-                await EmitSafelyAsync(emitEvent, DescribeLlamaProgress(promptProgress));
+                var progressText = DescribeLlamaProgress(promptProgress);
+                onPromptProgress?.Invoke(progressText);
+                if (emitEvent is not null)
+                {
+                    await EmitSafelyAsync(emitEvent, progressText);
+                }
             }
 
             var choices = chunk?["choices"] as JsonArray;

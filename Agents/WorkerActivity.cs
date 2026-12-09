@@ -5,7 +5,7 @@ namespace Rhodes.Core.Agents;
 /// <summary>
 /// What each running worker turn (a job, a goal round, A's or B's team turn) is doing right now, kept in memory so
 /// check_job, the background page and the log can tell "slow" from "stuck": which step it's on, what it's running,
-/// and when the model last wrote anything.
+/// and when the model last showed a sign of life (wrote something, or reported progress reading its prompt).
 /// </summary>
 public sealed class WorkerActivity
 {
@@ -31,7 +31,22 @@ public sealed class WorkerActivity
     }
 
     /// <summary>
-    /// The model just wrote something for this turn.
+    /// Changes the text but keeps the time it started, for progress within the same step ("reading the prompt · 40%").
+    /// </summary>
+    public void Update(string key, string text)
+    {
+        if (entries.TryGetValue(key, out var entry))
+        {
+            entry.Text = text;
+        }
+        else
+        {
+            Set(key, text);
+        }
+    }
+
+    /// <summary>
+    /// The model just wrote something for this turn, or the engine reported progress reading its prompt.
     /// </summary>
     public void Touch(string key)
     {
@@ -63,7 +78,7 @@ public sealed class WorkerActivity
     private static string DescribeEntry(string who, Entry entry, DateTimeOffset now)
     {
         var lastOutputTicks = Interlocked.Read(ref entry.LastOutputTicks);
-        var outputText = lastOutputTicks == 0 ? "the model hasn't written anything yet this turn" : $"the model last wrote {DescribeAgo(now - new DateTimeOffset(lastOutputTicks, TimeSpan.Zero))}";
+        var outputText = lastOutputTicks == 0 ? "no sign of life from the model yet this turn" : $"last sign of life from the model {DescribeAgo(now - new DateTimeOffset(lastOutputTicks, TimeSpan.Zero))}";
         return $"{who}: {entry.Text} (for {DescribeAgo(now - entry.Since).Replace(" ago", "")}; {outputText})";
     }
 

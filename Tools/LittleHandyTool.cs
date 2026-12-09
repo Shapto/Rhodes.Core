@@ -22,7 +22,7 @@ namespace Rhodes.Core.Tools
         private static readonly HashSet<string> HandyToolNames =
         [
             "search_memory", "search_chats", "read_chat", "search_document", "read_document", "web_search", "web_fetch", "list_files", "read_file",
-            "search_knowledge", "read_knowledge", "skill_view",
+            "search_knowledge", "read_knowledge", "skill_view", "decompile",
         ];
 
         /// <summary>

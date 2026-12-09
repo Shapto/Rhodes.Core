@@ -114,6 +114,8 @@ public sealed partial class WorkerRunner
     /// <summary>
     /// One model call, with a watchdog: if the model writes nothing for stallTimeout, the call is given up on with an
     /// InvalidOperationException saying so (haven gets marked down and the work moves on; on the laptop, the caller decides).
+    /// While llama-server reads the prompt in, its progress shows on the activity line ("reading the prompt · 6,200 / 14,000
+    /// tok at 90 tok/s") and counts as activity, so a slow re-read on haven isn't mistaken for a stall.
     /// </summary>
     private async Task<JsonObject> CallModelAsync(WorkerRequest request, string workerName, int stepNumber, JsonArray stepMessages, JsonArray? toolDefinitions, EngineEndpoint? endpoint, CancellationToken cancellationToken)
     {
@@ -153,7 +155,15 @@ public sealed partial class WorkerRunner
                 }
 
                 return Task.FromResult(true);
-            }, stallSource.Token, endpoint: endpoint);
+            }, stallSource.Token, endpoint: endpoint, onPromptProgress: progressText =>
+            {
+                Interlocked.Exchange(ref lastOutputTicks, DateTimeOffset.UtcNow.UtcTicks);
+                if (request.ActivityKey is { } activityKey)
+                {
+                    workerActivity.Update(activityKey, $"step {stepNumber + 1}: {progressText} on {engineName}");
+                    workerActivity.Touch(activityKey);
+                }
+            });
             logger.LogInformation("{WorkerName} step {Step}: the model answered on {Engine} in {Seconds:0.0} s", workerName, stepNumber + 1, engineName, callStopwatch.Elapsed.TotalSeconds);
             return responseMessage;
         }

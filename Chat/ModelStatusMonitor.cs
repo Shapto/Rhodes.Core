@@ -40,6 +40,11 @@ public sealed class ModelStatusMonitor : BackgroundService
     private readonly SemaphoreSlim checkLock = new(1, 1);
     private ModelStatusSnapshot currentStatus = new(ModelStates.Offline, "not checked yet", null, DateTimeOffset.MinValue);
 
+    // True once llama-server itself has been loading the current model (a load was asked for, or the router said "loading").
+    // Only then does "unloaded again" mean a failed load. "Loading" while the engine was still starting doesn't count:
+    // right after a cold start the router lists the model as unloaded because nobody has asked it to load yet.
+    private bool routerLoadSeen;
+
     public ModelStatusMonitor(EngineManager engineManager, LmStudioClient lmStudioClient, ModelManager modelManager, ILogger<ModelStatusMonitor> logger)
     {
         // The address follows the active engine, so each check builds its URL from engineManager.ServerRoot
@@ -86,7 +91,14 @@ public sealed class ModelStatusMonitor : BackgroundService
         try
         {
             var routerModels = await modelManager.RefreshAsync(cancellationToken);
-            var (state, detail) = DescribeEngine() ?? (routerModels is { Count: > 0 } && engineManager.CurrentEngine?.ServesOneModel != true ? CheckRouterModel() : await QueryHealthAsync(cancellationToken));
+            var engineDescription = DescribeEngine();
+            if (engineDescription is not null)
+            {
+                // The engine is starting, stopping or down: whatever the router does next starts from scratch.
+                routerLoadSeen = false;
+            }
+
+            var (state, detail) = engineDescription ?? (routerModels is { Count: > 0 } && engineManager.CurrentEngine?.ServesOneModel != true ? CheckRouterModel() : await QueryHealthAsync(cancellationToken));
             if (state != currentStatus.State)
             {
                 logger.LogInformation("Model server is now {State} ({Detail})", state, detail);
@@ -136,6 +148,7 @@ public sealed class ModelStatusMonitor : BackgroundService
                 return (ModelStates.Online, "ready · " + currentEntry.Id);
             case RouterModelStates.Loading:
             case RouterModelStates.Downloading:
+                routerLoadSeen = true;
                 return (ModelStates.Loading, currentEntry.Status + " " + currentEntry.Id);
         }
 
@@ -146,16 +159,19 @@ public sealed class ModelStatusMonitor : BackgroundService
 
         if (modelManager.IsLoadInProgress)
         {
+            routerLoadSeen = true;
             return (ModelStates.Loading, "loading " + currentEntry.Id);
         }
 
         // Unloaded with no load running: either nothing asked yet (start it) or a load just ended without the model coming up.
-        if (currentStatus.State == ModelStates.Loading && currentStatus.Model == currentEntry.Id)
+        if (routerLoadSeen && currentStatus.State == ModelStates.Loading && currentStatus.Model == currentEntry.Id)
         {
+            routerLoadSeen = false;
             modelManager.MarkLoadFailed("it stopped while loading (out of memory?) · see Logs/llama-server.log");
             return (ModelStates.Offline, $"{currentEntry.Id} failed to load · see Logs/llama-server.log");
         }
 
+        routerLoadSeen = true;
         modelManager.StartLoad(currentEntry.Id);
         return (ModelStates.Loading, "loading " + currentEntry.Id);
     }
