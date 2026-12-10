@@ -110,6 +110,7 @@ builder.Services.AddSingleton<HavenConnection>();
 builder.Services.AddSingleton<ICoreTool, HavenStatusTool>();
 builder.Services.AddSingleton<ICoreTool, HavenContainersTool>();
 builder.Services.AddSingleton<ICoreTool, HavenRunCommandTool>();
+builder.Services.AddSingleton<ICoreTool, HavenCopyFileTool>();
 
 // The knowledge library: reference material (decompiled RimWorld, Shapto's repos, .NET docs, lore) in RhodesIsland/Knowledge,
 // keyword-indexed into Data/knowledge.db. Indexing runs in the background at startup and only redoes changed files.

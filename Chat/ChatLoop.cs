@@ -52,6 +52,9 @@ public sealed partial class ChatLoop
     private const string OutOfToolsNote = "[Rhodes: you've used all your tool calls for this message. Answer now with what you found, and say plainly what you didn't get to, so Shapto can tell you to continue.]";
     private const string ContextFullNote = "[Rhodes: the chat's context is nearly full, so no more tool calls this message. Answer now with what you found, and say plainly what you didn't get to; the chat gets compacted after your answer and Shapto can tell you to continue.]";
     private const string UnfinishedActionNudge = "[Rhodes: your reply ends by saying you'll do something, but you didn't call a tool. If you meant to, call it now. If not, just answer without promising it.]";
+    private const string BudgetCutNudge = "[Rhodes: your thinking hit its limit in the middle of a thought, and what you wrote after that was still thinking, so Shapto saw none of it as an answer. Don't think it through again. Do the next concrete step now: call the next tool, or tell Shapto plainly what you found, what you'd do next, and what's still open.]";
+    // Text she writes after a budget cut is shown as thinking; past this much it's stopped and the step is asked again.
+    private const int MaximumTextAfterBudgetCutCharacters = 3000;
     private const string EmptyAnswerNudge = "[Rhodes: you stopped without answering. Carry on with what you were doing (call the next tool), or tell Shapto what you found and what's still open.]";
     private const string RepeatedCallsNote = "[Rhodes: you made the same tool calls over and over, so your tools are off for the rest of this message. Answer now with what you found, say plainly what you were stuck on, and Shapto can tell you how to go on.]";
 
@@ -300,6 +303,9 @@ public sealed partial class ChatLoop
             var claimCheckUsed = false;
             // One fresh try per turn when her thinking loops (see RepetitionDetector); a second loop ends the turn.
             var loopRetryUsed = false;
+            // One redo per turn when her thinking is cut off by the budget and she keeps thinking in the answer (see BudgetCutNudge).
+            var budgetCutRetryUsed = false;
+            var thinkingOffNextStep = false;
             // Exact repeats of calls she already made this message (see BuildRepeatedCallStep); too many and her tools are taken away.
             var repeatedCallCount = 0;
             var toolsWithdrawnForRepeats = false;
@@ -370,6 +376,13 @@ public sealed partial class ChatLoop
                     stepThinkingLevel = thinkingLevel == ThinkingLevel.Off ? ThinkingLevel.Off : ThinkingLevel.Light;
                 }
 
+                if (thinkingOffNextStep)
+                {
+                    // Her last thinking was cut off by the budget and she carried on thinking in the answer: no thinking this time.
+                    stepThinkingLevel = ThinkingLevel.Off;
+                    thinkingOffNextStep = false;
+                }
+
                 if (!offerTools)
                 {
                     // Without this she doesn't know the tools are gone, and tends to type her next call out as text.
@@ -381,6 +394,12 @@ public sealed partial class ChatLoop
                 var separateReasoningSeen = false;
                 var thinkingLimitHit = false;
                 var repetitionDetector = new RepetitionDetector();
+                // Set once llama-server's budget message shows up in her thinking. Until the one redo is used, what she
+                // writes after it is shown as thinking, since a cut-off thought usually carries on in the answer.
+                var budgetCutSeen = false;
+                var budgetCutRerouted = false;
+                var textAfterBudgetCutCharacters = 0;
+                var thinkingTail = "";
                 partialTurn.StartStep();
 
                 JsonObject responseMessage;
@@ -398,7 +417,20 @@ public sealed partial class ChatLoop
                             separateReasoningSeen = true;
                             thinkingCharacters += deltaText.Length;
                             await EmitAsync(onEvent, new ChatEvent("reasoning", deltaText));
+                            thinkingTail = thinkingTail + deltaText;
+                            thinkingTail = thinkingTail.Length > 300 ? thinkingTail[^300..] : thinkingTail;
+                            budgetCutSeen |= thinkingTail.Contains(LmStudioClient.ThinkingBudgetMessage.Trim(), StringComparison.Ordinal);
                             if (repetitionDetector.Feed(deltaText))
+                            {
+                                return false;
+                            }
+                        }
+                        else if (budgetCutSeen && !budgetCutRetryUsed)
+                        {
+                            budgetCutRerouted = true;
+                            textAfterBudgetCutCharacters += deltaText.Length;
+                            await EmitAsync(onEvent, new ChatEvent("reasoning", deltaText));
+                            if (repetitionDetector.Feed(deltaText) || textAfterBudgetCutCharacters > MaximumTextAfterBudgetCutCharacters)
                             {
                                 return false;
                             }
@@ -515,12 +547,37 @@ public sealed partial class ChatLoop
                 }
 
                 var (reasoning, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
+                var toolCalls = responseMessage["tool_calls"] as JsonArray;
+                if (budgetCutRerouted)
+                {
+                    // Already shown as thinking while it streamed, so it's kept as thinking, never as something she said.
+                    reasoning = JoinParts(reasoning, answer);
+                    answer = "";
+                    var stoppedEarly = textAfterBudgetCutCharacters > MaximumTextAfterBudgetCutCharacters;
+                    if (stoppedEarly || !offerTools || toolCalls is not { Count: > 0 })
+                    {
+                        budgetCutRetryUsed = true;
+                        thinkingOffNextStep = true;
+                        currentNudge = BudgetCutNudge;
+                        announcedAction = "";
+                        announcedReasoning = JoinParts(announcedReasoning, reasoning);
+                        if (reasoning.Length > 0)
+                        {
+                            reasoningParts.Add(reasoning);
+                        }
+
+                        logger.LogInformation("Chat {ConversationId}: her thinking was cut off by the budget and carried on in the answer; asking again without thinking", conversation.Id);
+                        await EmitAsync(onEvent, new ChatEvent("reasoning", "\n\n[Her thinking hit its limit mid-thought and carried on in the answer, so she's asked again to act or answer without more thinking.]\n\n"));
+                        await EmitAsync(onEvent, new ChatEvent("status", "thinking ran out mid-thought · asking her to act…"));
+                        continue;
+                    }
+                }
+
                 if (reasoning.Length > 0)
                 {
                     reasoningParts.Add(reasoning);
                 }
 
-                var toolCalls = responseMessage["tool_calls"] as JsonArray;
                 if (offerTools && toolCalls is not null && toolCalls.Count > 0)
                 {
                     textBeforeTools.Append(JoinParts(announcedAction, answer));

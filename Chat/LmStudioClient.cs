@@ -35,7 +35,11 @@ public sealed class LmStudioClient
     private const int LightThinkingBudget = 1000;
     private const int FullThinkingBudget = 4000;
     private const int CodeThinkingBudget = 8000;
-    private const string ThinkingBudgetMessage = "\n\nOkay, I've thought about this enough. Time to answer.";
+    /// <summary>
+    /// What llama-server writes into her thinking when the budget runs out, just before it ends the thinking block.
+    /// ChatLoop looks for it to notice a thought that was cut off mid-way and carried on in the answer.
+    /// </summary>
+    public const string ThinkingBudgetMessage = "\n\nOkay, I've thought about this enough. Time to answer.";
 
     /// <summary>
     /// Qwen3.6's recommended sampling for thinking mode (general tasks).
