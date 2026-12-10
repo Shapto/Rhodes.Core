@@ -1079,7 +1079,13 @@ app.MapPost("/skills/proposals/{proposalId}", (string proposalId, Rhodes.Core.Sk
 app.MapPost("/skills/proposals/{proposalId}/verify", async (string proposalId, Rhodes.Core.Skills.SkillVerifier skillVerifier, CancellationToken cancellationToken) =>
 {
     var outcome = await skillVerifier.VerifyAsync(proposalId, cancellationToken);
-    return outcome.Verification is { } verification ? Results.Ok(verification) : Results.Problem(outcome.Problem, statusCode: outcome.StatusCode);
+    return outcome.Result is { } result ? Results.Ok(result) : Results.Problem(outcome.Problem, statusCode: outcome.StatusCode);
+});
+// FIX FROM CHECK: rewrites a checked proposal from its findings; the rewrite replaces it on the page, waiting for Shapto.
+app.MapPost("/skills/proposals/{proposalId}/revise", async (string proposalId, Rhodes.Core.Skills.SkillVerifier skillVerifier, CancellationToken cancellationToken) =>
+{
+    var outcome = await skillVerifier.ReviseAsync(proposalId, cancellationToken);
+    return outcome.Result is { } result ? Results.Ok(result) : Results.Problem(outcome.Problem, statusCode: outcome.StatusCode);
 });
 app.MapPost("/skills/review/run", (Rhodes.Core.Skills.SkillReviewService skillReviewService) =>
 {

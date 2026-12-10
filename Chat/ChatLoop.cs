@@ -812,6 +812,24 @@ public sealed partial class ChatLoop
     /// How much of her thinking a stopped reply passes on to the next turn (the end of it, which is where she'd got to).
     /// </summary>
     private const int StoppedThinkingCharacters = 6000;
+    private const string StoppedThinkingHeading = "\nWhere my thinking had got to when he stopped me:\n";
+    private const string StoppedAnswerHeading = "\nWhat I'd written to him so far:\n";
+
+    /// <summary>
+    /// A stopped reply's text without its "where my thinking had got to" part, for when that thinking is sent as reasoning.
+    /// What she'd already written to Shapto stays.
+    /// </summary>
+    private static string RemoveStoppedThinking(string stoppedText)
+    {
+        var thinkingStart = stoppedText.IndexOf(StoppedThinkingHeading, StringComparison.Ordinal);
+        if (thinkingStart < 0)
+        {
+            return stoppedText;
+        }
+
+        var answerStart = stoppedText.IndexOf(StoppedAnswerHeading, thinkingStart, StringComparison.Ordinal);
+        return answerStart < 0 ? stoppedText[..thinkingStart] : stoppedText[..thinkingStart] + stoppedText[answerStart..];
+    }
 
     /// <summary>
     /// Keeps a stopped turn: tool calls that never got a result get one saying they didn't run (a call without a result
@@ -849,12 +867,12 @@ public sealed partial class ChatLoop
         var modelText = new StringBuilder("[Shapto stopped this reply partway through; I hadn't finished.]");
         if (thinkingTail.Length > 0)
         {
-            modelText.Append("\nWhere my thinking had got to when he stopped me:\n").Append(thinkingTail);
+            modelText.Append(StoppedThinkingHeading).Append(thinkingTail);
         }
 
         if (answer.Length > 0)
         {
-            modelText.Append("\nWhat I'd written to him so far:\n").Append(answer);
+            modelText.Append(StoppedAnswerHeading).Append(answer);
         }
 
         conversation.Messages.Add(new JsonObject
@@ -1636,6 +1654,19 @@ public sealed partial class ChatLoop
         var memoryCharacters = 0;
         var pendingToolImageIds = new List<string>();
 
+        // Only the reply just before this turn gets a stopped turn's full thinking back, so she can pick up where she was.
+        // Older stopped replies are ordinary history: their thinking goes back cut short like any other, or she'd keep
+        // returning to an old, abandoned thought in every new turn.
+        var latestReplyIndex = -1;
+        for (var searchIndex = Math.Min(currentTurnStartIndex, conversation.Messages.Count) - 1; searchIndex >= 0; searchIndex--)
+        {
+            if (GetString(conversation.Messages[searchIndex]["role"]) == "assistant")
+            {
+                latestReplyIndex = searchIndex;
+                break;
+            }
+        }
+
         for (var index = conversation.SummaryCoversThrough; index < conversation.Messages.Count; index++)
         {
             memoryCharacters += GetInteger(conversation.Messages[index]["rhodes_memory_characters"]) ?? 0;
@@ -1647,6 +1678,7 @@ public sealed partial class ChatLoop
                 .ToList();
             var isCurrentTurn = index >= currentTurnStartIndex;
             var reasoningText = GetString(requestMessage["rhodes_reasoning"]);
+            var wasStopped = requestMessage["rhodes_stopped"] is JsonValue stoppedValue && stoppedValue.TryGetValue<bool>(out var stoppedFlag) && stoppedFlag;
             var supersededNote = GetString(requestMessage["rhodes_superseded"]);
             var imageIds = (requestMessage["rhodes_images"] as JsonArray ?? [])
                 .Select(imageIdNode => GetString(imageIdNode))
@@ -1665,7 +1697,15 @@ public sealed partial class ChatLoop
             // Her reasoning goes back within its own turn, and on every visible message when ReasoningReplay is on.
             // Earlier turns' thinking goes back cut to its end, so a long chat can't fill the context with old reasoning.
             var sendsReasoning = isCurrentTurn || ReasoningReplay.Enabled && index >= conversation.ToolResultsCollapsedBefore;
-            if (sendsReasoning && !string.IsNullOrEmpty(reasoningText))
+            if (sendsReasoning && !string.IsNullOrEmpty(reasoningText) && wasStopped)
+            {
+                // A stopped reply's thinking goes back as thinking, not inside its text: seeing raw thinking as an earlier
+                // reply of hers, she'd carry on thinking in plain text in the next turn instead of in her reasoning.
+                var thinkingLimit = index == latestReplyIndex ? StoppedThinkingCharacters : MaximumReplayedReasoningCharacters;
+                requestMessage["reasoning_content"] = reasoningText.Length <= thinkingLimit ? reasoningText : "[…earlier thinking cut] " + reasoningText[^thinkingLimit..];
+                requestMessage["content"] = RemoveStoppedThinking(GetString(requestMessage["content"]) ?? "");
+            }
+            else if (sendsReasoning && !string.IsNullOrEmpty(reasoningText))
             {
                 requestMessage["reasoning_content"] = isCurrentTurn || reasoningText.Length <= MaximumReplayedReasoningCharacters ? reasoningText : "[…earlier thinking cut] " + reasoningText[^MaximumReplayedReasoningCharacters..];
             }
