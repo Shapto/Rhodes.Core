@@ -8,9 +8,10 @@ using Rhodes.Core.Heartbeat;
 namespace Rhodes.Core.Skills;
 
 /// <summary>
-/// What a VERIFY click got: the stored check, or why there is none (Problem, with the HTTP status the page should get).
+/// What a VERIFY or FIX FROM CHECK click got: the result for the page (the stored check, or the rewritten proposal), or why
+/// there is none (Problem, with the HTTP status the page should get).
 /// </summary>
-public sealed record SkillVerifyOutcome(SkillVerification? Verification, string? Problem, int StatusCode);
+public sealed record SkillCheckOutcome(object? Result, string? Problem, int StatusCode);
 
 /// <summary>
 /// The skills page's VERIFY button: a second look at a proposed skill before Shapto accepts it. A fresh model call that
@@ -18,7 +19,9 @@ public sealed record SkillVerifyOutcome(SkillVerification? Verification, string?
 /// doesn't, anything risky (approvals, deleting, sudo, secrets, haven), a description that's too broad or too narrow, and
 /// overlap with her other skills. Rhodes itself checks that the paths the skill names exist on this computer.
 /// It's the same model that wrote the skill, so it catches things the chat contradicts, not every mistake; Shapto still
-/// decides. A chat starting stops the check, so it never holds up a conversation.
+/// decides. FIX FROM CHECK then rewrites the proposal from the check's findings (dropping what the chat doesn't back up and
+/// anything risky), and the rewrite waits on the page like the original. A chat starting stops either, so they never hold
+/// up a conversation.
 /// </summary>
 public sealed partial class SkillVerifier
 {
@@ -53,6 +56,23 @@ public sealed partial class SkillVerifier
         {"verdict": "check", "summary": "one sentence for Shapto", "findings": [{"kind": "unsupported", "text": "..."}]}
         """;
 
+    private const string ReviseInstructions = """
+        You rewrite a skill that was proposed for Closure's skill library, using the findings of a check that compared it with
+        the conversation it came from. Closure is an AI who works with Shapto (they/them); skills are her short how-to guides
+        for kinds of tasks. Shapto still approves the result.
+
+        - Keep everything the check found backed up, in the same words where they're fine.
+        - For each "not backed up" finding: remove the claim, or narrow it to exactly what the conversation shows. Never keep
+          an unverified fact as a rule; if it's worth knowing, say plainly that it is unverified and how to check it.
+        - Remove every "risky" rule outright.
+        - Fix the description for each "scope" finding. For a "duplicate" finding, keep only what the other skill lacks.
+        - Resolve contradictions instead of hedging both ways.
+        Keep the same markdown shape (when it applies, rules and steps, pitfalls), short and general, with no story of the session.
+
+        Reply with only JSON, no other text:
+        {"description": "one line: when to use it", "content": "the whole new text"}
+        """;
+
     private readonly SkillStore skillStore;
     private readonly LmStudioClient lmStudioClient;
     private readonly ConversationStore conversationStore;
@@ -76,53 +96,106 @@ public sealed partial class SkillVerifier
     /// <summary>
     /// Checks one waiting proposal and stores the result on it, so the page shows it after a refresh too.
     /// </summary>
-    public async Task<SkillVerifyOutcome> VerifyAsync(string proposalId, CancellationToken requestCancellation)
+    public Task<SkillCheckOutcome> VerifyAsync(string proposalId, CancellationToken requestCancellation)
+    {
+        return RunExclusiveAsync(proposalId, requestCancellation, async (proposal, cancellationToken) =>
+        {
+            var (transcript, sourceNote) = FindSourceTranscript(proposal);
+            var missingPaths = FindMissingPaths(proposal.Content);
+            var answer = await AskVerifyAsync(proposal, transcript, cancellationToken);
+            var verification = ReadVerification(answer, missingPaths, sourceNote, transcript is not null);
+            if (!skillStore.SetVerification(proposal.Id, verification))
+            {
+                return new SkillCheckOutcome(null, "That proposal was decided while it was being checked.", StatusCodes.Status404NotFound);
+            }
+
+            logger.LogInformation("Skill proposal {Name} verified: {Verdict}", proposal.Name, verification.Verdict);
+            return new SkillCheckOutcome(verification, null, StatusCodes.Status200OK);
+        });
+    }
+
+    /// <summary>
+    /// FIX FROM CHECK: rewrites a checked proposal from its findings and stores the rewrite in its place. Its check is
+    /// cleared, so the page offers VERIFY again for the new text.
+    /// </summary>
+    public Task<SkillCheckOutcome> ReviseAsync(string proposalId, CancellationToken requestCancellation)
+    {
+        return RunExclusiveAsync(proposalId, requestCancellation, async (proposal, cancellationToken) =>
+        {
+            if (proposal.Verification is not { } verification)
+            {
+                return new SkillCheckOutcome(null, "Run VERIFY first: the fix works from the check's findings.", StatusCodes.Status409Conflict);
+            }
+
+            var (transcript, _) = FindSourceTranscript(proposal);
+            var answer = await AskReviseAsync(proposal, verification, transcript, cancellationToken);
+            if (!TryReadRevision(answer, out var description, out var content))
+            {
+                return new SkillCheckOutcome(null, "The rewrite couldn't be read. Try again.", StatusCodes.Status502BadGateway);
+            }
+
+            if (content.Trim() == proposal.Content.Trim() && description.Trim() == proposal.Description.Trim())
+            {
+                return new SkillCheckOutcome(null, "The rewrite came back unchanged.", StatusCodes.Status409Conflict);
+            }
+
+            try
+            {
+                if (!skillStore.ReviseProposal(proposal.Id, description, content))
+                {
+                    return new SkillCheckOutcome(null, "That proposal was decided while it was being rewritten.", StatusCodes.Status404NotFound);
+                }
+            }
+            catch (ArgumentException exception)
+            {
+                return new SkillCheckOutcome(null, "The rewrite can't be saved as a skill: " + exception.Message, StatusCodes.Status422UnprocessableEntity);
+            }
+
+            logger.LogInformation("Skill proposal {Name} rewritten from its check", proposal.Name);
+            return new SkillCheckOutcome(skillStore.GetProposal(proposal.Id), null, StatusCodes.Status200OK);
+        });
+    }
+
+    /// <summary>
+    /// Runs one check or rewrite at a time, never during a chat and only with the model up; a chat starting stops it.
+    /// </summary>
+    private async Task<SkillCheckOutcome> RunExclusiveAsync(string proposalId, CancellationToken requestCancellation, Func<SkillProposal, CancellationToken, Task<SkillCheckOutcome>> work)
     {
         if (skillStore.GetProposal(proposalId) is not { } proposal)
         {
-            return new SkillVerifyOutcome(null, "That proposal was already decided.", StatusCodes.Status404NotFound);
+            return new SkillCheckOutcome(null, "That proposal was already decided.", StatusCodes.Status404NotFound);
         }
 
         if (activityTracker.IsChatRunning)
         {
-            return new SkillVerifyOutcome(null, "Closure is in a chat right now. Try again when she's done.", StatusCodes.Status409Conflict);
+            return new SkillCheckOutcome(null, "Closure is in a chat right now. Try again when she's done.", StatusCodes.Status409Conflict);
         }
 
         var modelStatus = modelStatusMonitor.Current;
         if (modelStatus.State != ModelStates.Online)
         {
-            return new SkillVerifyOutcome(null, modelStatus.DescribeProblem(), StatusCodes.Status409Conflict);
+            return new SkillCheckOutcome(null, modelStatus.DescribeProblem(), StatusCodes.Status409Conflict);
         }
 
         if (!await verifyGate.WaitAsync(0, requestCancellation))
         {
-            return new SkillVerifyOutcome(null, "Another check is running. Try again when it's done.", StatusCodes.Status409Conflict);
+            return new SkillCheckOutcome(null, "Another check is running. Try again when it's done.", StatusCodes.Status409Conflict);
         }
 
-        using var checkCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation);
-        void StopCheck() => checkCancellation.Cancel();
-        activityTracker.ChatStarted += StopCheck;
+        using var workCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation);
+        void StopWork() => workCancellation.Cancel();
+        activityTracker.ChatStarted += StopWork;
         try
         {
-            var (transcript, sourceNote) = FindSourceTranscript(proposal);
-            var missingPaths = FindMissingPaths(proposal.Content);
-            var answer = await AskModelAsync(proposal, transcript, checkCancellation.Token);
-            var verification = ReadVerification(answer, missingPaths, sourceNote, transcript is not null);
-            if (!skillStore.SetVerification(proposal.Id, verification))
-            {
-                return new SkillVerifyOutcome(null, "That proposal was decided while it was being checked.", StatusCodes.Status404NotFound);
-            }
-
-            logger.LogInformation("Skill proposal {Name} verified: {Verdict}", proposal.Name, verification.Verdict);
-            return new SkillVerifyOutcome(verification, null, StatusCodes.Status200OK);
+            return await work(proposal, workCancellation.Token);
         }
         catch (OperationCanceledException) when (!requestCancellation.IsCancellationRequested)
         {
-            return new SkillVerifyOutcome(null, "A chat started, so the check stopped. Try again later.", StatusCodes.Status409Conflict);
+            return new SkillCheckOutcome(null, "A chat started, so it stopped. Try again later.", StatusCodes.Status409Conflict);
         }
         finally
         {
-            activityTracker.ChatStarted -= StopCheck;
+            activityTracker.ChatStarted -= StopWork;
             verifyGate.Release();
         }
     }
@@ -162,7 +235,7 @@ public sealed partial class SkillVerifier
         return (SkillReviewService.BuildTranscript(conversation.Messages, MaximumTranscriptCharacters), "compared with the whole chat it came from (newest part if long)");
     }
 
-    private async Task<string> AskModelAsync(SkillProposal proposal, string? transcript, CancellationToken cancellationToken)
+    private async Task<string> AskVerifyAsync(SkillProposal proposal, string? transcript, CancellationToken cancellationToken)
     {
         var request = new StringBuilder();
         request.AppendLine("Her existing skills:");
@@ -196,6 +269,63 @@ public sealed partial class SkillVerifier
         var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
         var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
         return answer;
+    }
+
+    private async Task<string> AskReviseAsync(SkillProposal proposal, SkillVerification verification, string? transcript, CancellationToken cancellationToken)
+    {
+        var request = new StringBuilder();
+        request.Append("Skill name: ").AppendLine(proposal.Name);
+        request.Append("Description: ").AppendLine(proposal.Description);
+        request.AppendLine().AppendLine("Proposed text:").AppendLine(proposal.Content);
+        request.AppendLine().Append("The check's verdict: ").Append(verification.Verdict).Append(". ").AppendLine(verification.Summary);
+        request.AppendLine("Its findings:");
+        foreach (var finding in verification.Findings)
+        {
+            request.Append("- ").Append(finding.Kind).Append(": ").AppendLine(finding.Text);
+        }
+
+        if (verification.MissingPaths.Count > 0)
+        {
+            request.Append("- unsupported: these paths don't exist on Closure's computer (they may be on haven): ").AppendLine(string.Join(", ", verification.MissingPaths));
+        }
+
+        request.AppendLine().AppendLine(transcript is null ? "The conversation it came from is not available." : "The conversation it came from:\n" + transcript);
+        var requestMessages = new JsonArray
+        {
+            new JsonObject { ["role"] = "system", ["content"] = ReviseInstructions },
+            new JsonObject { ["role"] = "user", ["content"] = request.ToString() },
+        };
+        var responseMessage = await lmStudioClient.StreamCompletionAsync(requestMessages, null, ThinkingLevel.Light, (_, _) => Task.FromResult(true), cancellationToken, restartFromScratchOnCrash: true);
+        var (_, answer) = ThinkingSplitter.Split(GetString(responseMessage["content"]), GetString(responseMessage["reasoning_content"]));
+        return answer;
+    }
+
+    private static bool TryReadRevision(string answer, out string description, out string content)
+    {
+        description = "";
+        content = "";
+        var startIndex = answer.IndexOf('{');
+        var endIndex = answer.LastIndexOf('}');
+        if (startIndex < 0 || endIndex <= startIndex)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(answer[startIndex..(endIndex + 1)]) is not JsonObject answerObject)
+            {
+                return false;
+            }
+
+            description = GetString(answerObject["description"])?.Trim() ?? "";
+            content = GetString(answerObject["content"])?.Trim() ?? "";
+            return description.Length > 0 && content.Length > 0;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

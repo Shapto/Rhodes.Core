@@ -41,7 +41,7 @@ function createProposalCard(proposal) {
     const topLine = addElement(cardElement, 'div', 'memory-top');
     addElement(topLine, 'span', 'proposal-kind', proposal.action === 'create' ? 'NEW SKILL' : 'UPDATE');
     addElement(topLine, 'span', 'trigger-name mono', proposal.name);
-    addElement(topLine, 'span', 'mono bench-meta', formatAge(proposal.createdAt) + ' · ' + proposal.source);
+    addElement(topLine, 'span', 'mono bench-meta', formatAge(proposal.createdAt) + ' · ' + proposal.source + (proposal.revisedAt ? ' · fixed from check ' + formatAge(proposal.revisedAt) : ''));
     addElement(cardElement, 'div', 'skill-description', proposal.description);
     if (proposal.reason) addElement(cardElement, 'p', 'skill-proposal-reason', 'Why: ' + proposal.reason);
 
@@ -66,7 +66,7 @@ function createProposalCard(proposal) {
     verifyButton.title = 'A second look: checks the skill against the chat it came from, flags risky rules and paths that don\'t exist';
     const verificationElement = addElement(cardElement, 'div', 'skill-verification');
     verificationElement.hidden = !proposal.verification;
-    if (proposal.verification) showVerification(verificationElement, proposal.verification);
+    if (proposal.verification) showVerification(verificationElement, proposal);
 
     editButton.addEventListener('click', () => {
         editArea.hidden = false;
@@ -103,7 +103,8 @@ async function decideProposal(proposal, decision, editedContent, cardElement) {
 
 const verificationKindLabels = { supported: 'BACKED UP', unsupported: 'NOT BACKED UP', risky: 'RISKY', scope: 'SCOPE', duplicate: 'OVERLAP' };
 
-function showVerification(verificationElement, verification) {
+function showVerification(verificationElement, proposal) {
+    const verification = proposal.verification;
     verificationElement.hidden = false;
     verificationElement.replaceChildren();
     verificationElement.dataset.verdict = verification.verdict;
@@ -123,6 +124,29 @@ function showVerification(verificationElement, verification) {
     if (verification.missingPaths.length > 0) {
         addElement(verificationElement, 'p', 'skill-missing-paths mono', 'Not on this laptop (or on haven): ' + verification.missingPaths.join(', '));
     }
+    const needsFix = verification.verdict !== 'looks right' || verification.findings.some(finding => finding.kind !== 'supported');
+    if (needsFix) {
+        const fixLine = addElement(verificationElement, 'div', 'memory-actions');
+        const fixButton = addElement(fixLine, 'button', 'turn-action', 'FIX FROM CHECK');
+        fixButton.type = 'button';
+        fixButton.title = 'Rewrites the proposal from these findings. The rewrite waits here for you; VERIFY it again before accepting.';
+        fixButton.addEventListener('click', () => reviseProposal(proposal, fixButton));
+    }
+}
+
+async function reviseProposal(proposal, fixButton) {
+    fixButton.disabled = true;
+    fixButton.textContent = 'REWRITING…';
+    try {
+        await fetchJson('/skills/proposals/' + encodeURIComponent(proposal.id) + '/revise', { method: 'POST' });
+    } catch (reviseError) {
+        fixButton.disabled = false;
+        fixButton.textContent = 'FIX FROM CHECK';
+        await showNotice("COULDN'T FIX IT", reviseError.message);
+        return;
+    }
+    shownProposalKey = null;
+    loadSkills();
 }
 
 async function verifyProposal(proposal, verifyButton, verificationElement) {
@@ -131,7 +155,7 @@ async function verifyProposal(proposal, verifyButton, verificationElement) {
     try {
         const verification = await fetchJson('/skills/proposals/' + encodeURIComponent(proposal.id) + '/verify', { method: 'POST' });
         proposal.verification = verification;
-        showVerification(verificationElement, verification);
+        showVerification(verificationElement, proposal);
     } catch (verifyError) {
         await showNotice("COULDN'T CHECK IT", verifyError.message);
     } finally {
@@ -267,7 +291,7 @@ async function loadSkills() {
     const isEditingProposal = [...proposalListElement.querySelectorAll('textarea')].some(editArea => !editArea.hidden);
     document.getElementById('proposalsNote').textContent = skillsData.proposals.length === 0 ? 'nothing waiting' : skillsData.proposals.length + ' waiting';
     document.getElementById('proposalsPanel').classList.toggle('accent', skillsData.proposals.length > 0);
-    const proposalKey = skillsData.proposals.map(proposal => proposal.id + ':' + (proposal.verification ? proposal.verification.checkedAt : '')).join(',');
+    const proposalKey = skillsData.proposals.map(proposal => proposal.id + ':' + (proposal.verification ? proposal.verification.checkedAt : '') + ':' + (proposal.revisedAt || '')).join(',');
     if (!isEditingProposal && proposalKey !== shownProposalKey) {
         shownProposalKey = proposalKey;
         const proposalsFragment = document.createDocumentFragment();

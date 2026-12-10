@@ -13,9 +13,10 @@ public sealed record SkillInfo(string Name, string Description, DateTimeOffset U
 /// <summary>
 /// A skill change waiting for Shapto: a new skill (create) or a new version of one (update), from the background review.
 /// Source says where it came from ("review of: chat title"); ConversationId and the message range say exactly which stretch
-/// (older proposals have none). Verification is the last VERIFY check. CurrentContent is filled in for the page.
+/// (older proposals have none). Verification is the last VERIFY check; RevisedAt is set when FIX FROM CHECK rewrote it.
+/// CurrentContent is filled in for the page.
 /// </summary>
-public sealed record SkillProposal(string Id, string Action, string Name, string Description, string Content, string Reason, string Source, DateTimeOffset CreatedAt, string? CurrentContent = null, string? ConversationId = null, int? FromIndex = null, int? ToIndex = null, SkillVerification? Verification = null);
+public sealed record SkillProposal(string Id, string Action, string Name, string Description, string Content, string Reason, string Source, DateTimeOffset CreatedAt, string? CurrentContent = null, string? ConversationId = null, int? FromIndex = null, int? ToIndex = null, SkillVerification? Verification = null, DateTimeOffset? RevisedAt = null);
 
 /// <summary>
 /// The VERIFY check of a proposal: a verdict ("looks right", "check", "wrong"), a one-line summary, the findings, the paths
@@ -266,6 +267,27 @@ public sealed partial class SkillStore
             }
 
             File.WriteAllText(proposalPath, JsonSerializer.Serialize(proposal with { Verification = verification, CurrentContent = null }, JsonSerializerOptions.Web));
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Replaces a waiting proposal's text with a rewrite (FIX FROM CHECK). Its check is cleared, since it no longer matches.
+    /// False when the proposal was decided meanwhile; throws ArgumentException when the rewrite can't be saved as a skill.
+    /// </summary>
+    public bool ReviseProposal(string proposalId, string description, string content)
+    {
+        lock (storeLock)
+        {
+            var proposalPath = ProposalPath(proposalId);
+            if (!ProposalIdPattern().IsMatch(proposalId) || ReadProposalFile(proposalPath) is not { } proposal)
+            {
+                return false;
+            }
+
+            ValidateForSave(proposal.Name, description, content);
+            var revised = proposal with { Description = description.Trim(), Content = content.Trim(), Verification = null, RevisedAt = DateTimeOffset.Now, CurrentContent = null };
+            File.WriteAllText(proposalPath, JsonSerializer.Serialize(revised, JsonSerializerOptions.Web));
             return true;
         }
     }
