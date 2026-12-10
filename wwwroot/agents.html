@@ -79,7 +79,14 @@
                         <span class="panel-heading-note mono" id="detailNote"></span>
                     </div>
                     <div class="job-detail" id="jobDetail"></div>
+                    <div class="job-message" id="jobMessageArea" hidden>
+                        <span class="setting-key mono">MESSAGE FOR B</span>
+                        <textarea class="job-message-input" id="jobMessageInput" rows="3" placeholder="change of plans, a hint, what to skip… he reads it at the start of his next round"></textarea>
+                        <button type="button" class="turn-action" id="sendJobMessageButton">SEND</button>
+                    </div>
                     <div class="trigger-toolbar">
+                        <button type="button" class="turn-action" id="pauseJobButton" hidden>PAUSE</button>
+                        <button type="button" class="turn-action" id="resumeJobButton" hidden>RESUME</button>
                         <button type="button" class="turn-action danger" id="cancelJobButton">CANCEL</button>
                         <button type="button" class="turn-action" id="closeDetailButton">CLOSE</button>
                     </div>

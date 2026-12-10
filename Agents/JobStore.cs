@@ -33,6 +33,12 @@ public static class JobStatuses
     /// </summary>
     public const string Stopped = "stopped";
 
+    /// <summary>
+    /// Paused by Shapto: not finished, not in the queue. Resume puts it back in the queue and it picks up where it was
+    /// (a goal from its round count and notes).
+    /// </summary>
+    public const string Paused = "paused";
+
     public static readonly HashSet<string> Finished = [Done, Failed, Cancelled, Stopped];
 }
 
@@ -70,6 +76,11 @@ public sealed record Job(
 /// of being the goal). BestCommit is the git commit to roll back to; Branch is where their work goes.
 /// QuietRounds counts rounds in a row with no new findings, no file changes and no better score.
 /// </summary>
+/// <summary>
+/// A message Shapto sends to a running, waiting or paused job from the Closure B page.
+/// </summary>
+public sealed record JobMessage(string Text);
+
 public sealed record TeamJobState(long JobId, string CheckMode, bool? BaselinePassed, double? BestScore, string? BestCommit, string? Branch, int QuietRounds);
 
 /// <summary>
@@ -120,6 +131,13 @@ public sealed class JobStore : IDisposable
             last_check_output     TEXT
         );
         """);
+        // auto_approve: the job was started from an AUTO-APPROVE chat (or an IDE turn), so it runs without approval cards.
+        // notice_seen: Shapto dismissed its "finished" notice. Jobs from before the column count as seen (DEFAULT 1);
+        // new jobs are inserted with 0, so their notice waits until he dismisses it, however long that takes.
+        AddColumnIfMissing("auto_approve", "INTEGER NOT NULL DEFAULT 0");
+        AddColumnIfMissing("notice_seen", "INTEGER NOT NULL DEFAULT 1");
+        // When it was paused, so resuming can move the time budget's start forward by the paused time.
+        AddColumnIfMissing("paused_at", "INTEGER");
         Execute("UPDATE jobs SET status = 'queued' WHERE status = 'running';");
         // What a team job remembers between rounds (and across a restart): how its check works and the best state so far.
         Execute("""
@@ -146,15 +164,16 @@ public sealed class JobStore : IDisposable
         return File.Exists(notesPath) ? File.ReadAllText(notesPath) : "";
     }
 
-    public long Create(string kind, string title, string brief, string? conversationId, string? goalFolder = null, string? goalCheck = null, int goalMaximumRounds = 0, int goalMaximumMinutes = 0)
+    public long Create(string kind, string title, string brief, string? conversationId, string? goalFolder = null, string? goalCheck = null, int goalMaximumRounds = 0, int goalMaximumMinutes = 0, bool autoApprove = false)
     {
         lock (databaseLock)
         {
             using var command = CreateCommand("""
-            INSERT INTO jobs (kind, title, brief, conversation_id, created_at, goal_folder, goal_check, goal_maximum_rounds, goal_maximum_minutes)
-            VALUES ($kind, $title, $brief, $conversationId, $now, $goalFolder, $goalCheck, $maximumRounds, $maximumMinutes);
+            INSERT INTO jobs (kind, title, brief, conversation_id, created_at, goal_folder, goal_check, goal_maximum_rounds, goal_maximum_minutes, auto_approve, notice_seen)
+            VALUES ($kind, $title, $brief, $conversationId, $now, $goalFolder, $goalCheck, $maximumRounds, $maximumMinutes, $autoApprove, 0);
             SELECT last_insert_rowid();
             """,
+                ("$autoApprove", autoApprove ? 1 : 0),
                 ("$kind", kind),
                 ("$title", title),
                 ("$brief", brief),
@@ -249,6 +268,39 @@ public sealed class JobStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// True when the job was started from an AUTO-APPROVE chat or an IDE turn: JobService runs it without approval cards.
+    /// </summary>
+    public bool IsAutoApproved(long jobId)
+    {
+        lock (databaseLock)
+        {
+            using var command = CreateCommand("SELECT auto_approve FROM jobs WHERE id = $id;", ("$id", jobId));
+            return Convert.ToInt64(command.ExecuteScalar() ?? 0L) != 0;
+        }
+    }
+
+    /// <summary>
+    /// Finished jobs whose notice Shapto hasn't dismissed yet, newest first: the chat page keeps showing them until he does,
+    /// so a goal that finished at 3 a.m. is still there in the morning.
+    /// </summary>
+    public IReadOnlyList<Job> ListUnseenFinished(int limit)
+    {
+        lock (databaseLock)
+        {
+            using var command = CreateCommand("SELECT " + JobColumns + " FROM jobs WHERE notice_seen = 0 AND status IN ('done', 'failed', 'cancelled', 'stopped') ORDER BY finished_at DESC LIMIT $limit;", ("$limit", limit));
+            return ReadJobs(command);
+        }
+    }
+
+    public bool MarkNoticeSeen(long jobId)
+    {
+        lock (databaseLock)
+        {
+            return Execute("UPDATE jobs SET notice_seen = 1 WHERE id = $id;", ("$id", jobId)) > 0;
+        }
+    }
+
     public void MarkDelivered(IEnumerable<long> jobIds)
     {
         lock (databaseLock)
@@ -280,6 +332,64 @@ public sealed class JobStore : IDisposable
         {
             Execute("UPDATE jobs SET status = 'queued' WHERE id = $id AND status = 'running';", ("$id", jobId));
         }
+    }
+
+    /// <summary>
+    /// Pauses a waiting or running job. A running one is stopped by JobService through its cancellation token, and since
+    /// it's no longer "running" by then, it isn't put back in the queue.
+    /// </summary>
+    public bool Pause(long jobId)
+    {
+        lock (databaseLock)
+        {
+            return Execute("UPDATE jobs SET status = 'paused', paused_at = $now WHERE id = $id AND status IN ('queued', 'running');",
+                ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                ("$id", jobId)) > 0;
+        }
+    }
+
+    /// <summary>
+    /// Back in the queue after a pause. The paused time doesn't count against its time budget: started_at moves forward by it.
+    /// </summary>
+    public bool Resume(long jobId)
+    {
+        lock (databaseLock)
+        {
+            return Execute("""
+            UPDATE jobs SET status = 'queued',
+                started_at = CASE WHEN started_at IS NULL OR paused_at IS NULL THEN started_at ELSE started_at + ($now - paused_at) END,
+                paused_at = NULL
+            WHERE id = $id AND status = 'paused';
+            """,
+                ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                ("$id", jobId)) > 0;
+        }
+    }
+
+    public string MessagesPath(long jobId) => Path.Combine(NotesFolder, $"{jobId}-messages.md");
+
+    /// <summary>
+    /// A message from Shapto for a job that hasn't finished. It's kept in its own file and shown in full at the top of every
+    /// later round (it never scrolls out like old notes do), so it steers the rest of the job without restarting it.
+    /// A team job also gets it in its channel, which both of them read.
+    /// </summary>
+    public void AddMessageFromShapto(long jobId, string kind, string messageText)
+    {
+        var stampedMessage = $"## {DateTimeOffset.Now:yyyy-MM-dd HH:mm}\n{messageText.Trim()}\n\n";
+        lock (databaseLock)
+        {
+            File.AppendAllText(MessagesPath(jobId), stampedMessage);
+            if (kind == JobKinds.Team)
+            {
+                File.AppendAllText(ChannelPath(jobId), "\n\n## Message from Shapto\n" + messageText.Trim() + "\n");
+            }
+        }
+    }
+
+    public string ReadMessagesFromShapto(long jobId)
+    {
+        var messagesPath = MessagesPath(jobId);
+        return File.Exists(messagesPath) ? File.ReadAllText(messagesPath).Trim() : "";
     }
 
     public void AddToolCalls(long jobId, int toolCalls)
@@ -318,7 +428,7 @@ public sealed class JobStore : IDisposable
     {
         lock (databaseLock)
         {
-            return Execute("UPDATE jobs SET status = 'cancelled', outcome = 'cancelled', finished_at = $now WHERE id = $id AND status IN ('queued', 'running');",
+            return Execute("UPDATE jobs SET status = 'cancelled', outcome = 'cancelled', finished_at = $now WHERE id = $id AND status IN ('queued', 'running', 'paused');",
                 ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
                 ("$id", jobId)) > 0;
         }
@@ -372,6 +482,15 @@ public sealed class JobStore : IDisposable
         }
 
         return command;
+    }
+
+    private void AddColumnIfMissing(string columnName, string columnDefinition)
+    {
+        using var command = CreateCommand("SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = $name;", ("$name", columnName));
+        if (Convert.ToInt64(command.ExecuteScalar()) == 0)
+        {
+            Execute($"ALTER TABLE jobs ADD COLUMN {columnName} {columnDefinition};");
+        }
     }
 
     private int Execute(string sql, params (string Name, object? Value)[] parameters)

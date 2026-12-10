@@ -81,6 +81,33 @@ public sealed class ApprovalService : IDisposable
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ApprovalDecision>> pendingRequests = new();
     private readonly ConcurrentDictionary<string, PendingApproval> routedCards = new();
     private static readonly AsyncLocal<ApprovalScope?> currentScope = new();
+    private static readonly AsyncLocal<bool> skipApprovals = new();
+    private static readonly AsyncLocal<Func<bool>?> autoApproveCheck = new();
+
+    /// <summary>
+    /// True for a turn that should never stop to ask (an IDE turn through /v1/chat/completions): every card is allowed once.
+    /// Flows into everything the turn starts, Little Handy included.
+    /// </summary>
+    public static bool SkipApprovals
+    {
+        get => skipApprovals.Value;
+        set => skipApprovals.Value = value;
+    }
+
+    /// <summary>
+    /// Asked at each approval: true while the running chat's AUTO-APPROVE toggle is on. Set by ChatLoop for its turn,
+    /// as a check rather than a value so flipping the toggle mid-turn applies to the next card.
+    /// </summary>
+    public static Func<bool>? AutoApproveCheck
+    {
+        get => autoApproveCheck.Value;
+        set => autoApproveCheck.Value = value;
+    }
+
+    /// <summary>
+    /// True when the running turn doesn't ask (an IDE turn, or a chat with AUTO-APPROVE on). Jobs started now inherit it.
+    /// </summary>
+    public static bool IsAutoApprovingNow => SkipApprovals || AutoApproveCheck?.Invoke() == true;
 
     /// <summary>
     /// The job-only allowances of the job running in this async flow, or null. Set by the job runner for a /goal.
@@ -95,6 +122,21 @@ public sealed class ApprovalService : IDisposable
     /// Cards waiting for an answer that no chat stream is showing, oldest first.
     /// </summary>
     public IReadOnlyList<PendingApproval> ListPending() => routedCards.Values.OrderBy(card => card.CreatedAt).ToList();
+
+    /// <summary>
+    /// Puts a card that went to a client with no approval buttons (an IDE through /v1/chat/completions) on the pending
+    /// list too, so the chat page or ShapBot can answer it. It leaves the list when the request is answered or times out.
+    /// </summary>
+    public void ShowOnPendingList(string requestId, string category, string title, string detail, string alwaysLabel)
+    {
+        if (!pendingRequests.ContainsKey(requestId))
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.Now;
+        routedCards[requestId] = new PendingApproval(requestId, category, title, detail, alwaysLabel, now, now + AnswerTimeout);
+    }
     private readonly ILogger<ApprovalService> logger;
 
     public ApprovalService(string databasePath, ILogger<ApprovalService> logger)
@@ -126,7 +168,7 @@ public sealed class ApprovalService : IDisposable
     /// </summary>
     public async Task<ApprovalDecision> RequestAsync(ApprovalRequest request, Func<ChatEvent, Task>? emitEvent, CancellationToken cancellationToken)
     {
-        if (IsAlwaysAllowed(request))
+        if (SkipApprovals || AutoApproveCheck?.Invoke() == true || IsAlwaysAllowed(request))
         {
             return ApprovalDecision.AllowOnce;
         }

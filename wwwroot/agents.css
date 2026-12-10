@@ -57,3 +57,27 @@
 .character-text {
     min-height: 420px;
 }
+
+/* MESSAGE FOR B: a note to a waiting, running or paused job, read at the start of his next round. */
+.job-message {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 10px;
+}
+
+    .job-message[hidden] {
+        display: none;
+    }
+
+    /* rhodes.css sizes every textarea for the chat box; this one is an ordinary field. */
+    .job-message-input {
+        flex: none;
+        width: 100%;
+        max-height: none;
+        resize: vertical;
+    }
+
+    .job-message .turn-action {
+        align-self: flex-end;
+    }

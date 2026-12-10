@@ -364,6 +364,8 @@ app.MapGet("/status", (ModelStatusMonitor modelStatusMonitor) => modelStatusMoni
 Rhodes.Core.SystemControl.SystemEndpoints.Map(app);
 Rhodes.Core.Files.FileEndpoints.Map(app);
 Rhodes.Core.Scratch.ScratchEndpoints.Map(app);
+// OpenAI-compatible /v1 for IDEs (Rider, Visual Studio, VS Code): base URL http://<laptop>:<port>/v1, API key = access token.
+Rhodes.Core.Chat.OpenAiEndpoints.Map(app, dataFolder);
 
 // Model switching (llama-server router mode, one [section] per model in models.ini, or RustingStrata's models file)
 // and the home page's settings.
@@ -666,6 +668,21 @@ app.MapPost("/chats/{conversationId}/review", (string conversationId, ReviewChoi
 });
 
 // The Stop button: cancels the chat's running turn (it's rolled back). Leaving the page doesn't, so the turn finishes on its own.
+// The AUTO-APPROVE toggle in the chat bar: her tools run without approval cards in this chat while it's on.
+app.MapPost("/chats/{conversationId}/auto-approve", (string conversationId, AutoApproveChoice autoApproveChoice, ConversationManager conversationManager, ConversationStore conversationStore) =>
+{
+    var conversation = conversationManager.Get(conversationId);
+    if (conversation is null)
+    {
+        return Results.NotFound("That chat doesn't exist.");
+    }
+
+    conversation.AutoApprove = autoApproveChoice.Enabled;
+    conversationStore.SaveAutoApprove(conversation);
+    app.Logger.LogInformation("Chat {ConversationId}: auto-approve {State}", conversation.Id, conversation.AutoApprove ? "on" : "off");
+    return Results.Ok(new { enabled = conversation.AutoApprove });
+});
+
 app.MapPost("/chats/{conversationId}/stop", (string conversationId, RunningTurns runningTurns) =>
     runningTurns.Stop(conversationId) ? Results.Ok() : Results.NotFound("Nothing is running in that chat."));
 
@@ -988,8 +1005,32 @@ app.MapGet("/approvals/pending", (ApprovalService approvalService) => approvalSe
 
 app.MapGet("/jobs", (int? limit, Rhodes.Core.Agents.JobStore jobStore) => jobStore.List(Math.Clamp(limit ?? 30, 1, 200)));
 app.MapGet("/jobs/{jobId:long}", (long jobId, Rhodes.Core.Agents.JobStore jobStore, Rhodes.Core.Agents.WorkerActivity workerActivity) =>
-    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId), Channel = File.Exists(jobStore.ChannelPath(jobId)) ? File.ReadAllText(jobStore.ChannelPath(jobId)) : "", Activity = workerActivity.Describe(jobId) }) : Results.NotFound());
-app.MapPost("/jobs/{jobId:long}/cancel", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Cancel(jobId) ? Results.Ok() : Results.Conflict("That job isn't waiting or running."));
+    jobStore.Get(jobId) is { } job ? Results.Ok(new { Job = job, Notes = jobStore.ReadNotes(jobId), Channel = File.Exists(jobStore.ChannelPath(jobId)) ? File.ReadAllText(jobStore.ChannelPath(jobId)) : "", Activity = workerActivity.Describe(jobId), Messages = jobStore.ReadMessagesFromShapto(jobId) }) : Results.NotFound());
+app.MapPost("/jobs/{jobId:long}/cancel", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Cancel(jobId) ? Results.Ok() : Results.Conflict("That job isn't waiting, running or paused."));
+// Pause stops a job where it is without ending it; resume puts it back in the queue (a goal carries on from its round).
+app.MapPost("/jobs/{jobId:long}/pause", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Pause(jobId) ? Results.Ok() : Results.Conflict("That job isn't waiting or running."));
+app.MapPost("/jobs/{jobId:long}/resume", (long jobId, Rhodes.Core.Agents.JobService jobService) => jobService.Resume(jobId) ? Results.Ok() : Results.Conflict("That job isn't paused."));
+// A message for B mid-job: added to its notes (a team job's channel), read at the start of his next round.
+app.MapPost("/jobs/{jobId:long}/message", (long jobId, Rhodes.Core.Agents.JobMessage jobMessage, Rhodes.Core.Agents.JobStore jobStore) =>
+{
+    if (jobStore.Get(jobId) is not { } job)
+    {
+        return Results.NotFound();
+    }
+
+    if (Rhodes.Core.Agents.JobStatuses.Finished.Contains(job.Status))
+    {
+        return Results.Conflict("That job already finished. Tell Closure instead.");
+    }
+
+    if (string.IsNullOrWhiteSpace(jobMessage.Text))
+    {
+        return Results.BadRequest("The message is empty.");
+    }
+
+    jobStore.AddMessageFromShapto(jobId, job.Kind, jobMessage.Text);
+    return Results.Ok();
+});
 app.MapGet("/jobs/status", (Rhodes.Core.Agents.JobService jobService, Rhodes.Core.Engines.HelperEngine helperEngine) =>
     Results.Ok(new { Haven = helperEngine.Status, LaptopBusyWith = helperEngine.LaptopBusyWith, WaitingFor = jobService.DescribeWait(), Name = Rhodes.Core.Agents.ClosureBPersona.ReadName() }));
 
@@ -1000,8 +1041,13 @@ app.MapGet("/background", (int? finishedWithinMinutes, ApprovalService approvalS
     var finishedJobs = jobStore.List(20)
         .Where(job => job.FinishedAt is { } finishedAt && finishedAt >= since)
         .Select(job => new { job.Id, job.Title, job.Kind, job.Status, job.Outcome, job.FinishedAt });
-    return Results.Ok(new { Approvals = approvalService.ListPending(), FinishedJobs = finishedJobs });
+    // UnseenJobs: finished jobs whose notice wasn't dismissed yet, however old (an overnight goal is still there in the morning).
+    var unseenJobs = jobStore.ListUnseenFinished(20)
+        .Select(job => new { job.Id, job.Title, job.Kind, job.Status, job.Outcome, job.FinishedAt, job.GoalRounds, job.ToolCalls });
+    return Results.Ok(new { Approvals = approvalService.ListPending(), FinishedJobs = finishedJobs, UnseenJobs = unseenJobs });
 });
+// Dismissing a finished-job notice (the × on the chat page): it's gone everywhere, not just in that browser.
+app.MapPost("/jobs/{jobId:long}/seen", (long jobId, Rhodes.Core.Agents.JobStore jobStore) => jobStore.MarkNoticeSeen(jobId) ? Results.Ok() : Results.NotFound());
 
 // The two characters, editable from the page: Closure A's persona.md and Closure B's closure-b.md. Both are read fresh
 // on every request, so a save applies to the next reply or job without a restart.
@@ -1117,6 +1163,13 @@ static void ApplyRequestedReviewMode(Conversation conversation, ChatRequest chat
     {
         conversation.ReviewMode = requestedMode;
         conversationStore.SaveReviewMode(conversation);
+    }
+
+    // AUTO-APPROVE picked before a new chat existed is saved with its first message, same as the review mode.
+    if (chatRequest.AutoApprove is { } requestedAutoApprove && requestedAutoApprove != conversation.AutoApprove)
+    {
+        conversation.AutoApprove = requestedAutoApprove;
+        conversationStore.SaveAutoApprove(conversation);
     }
 }
 

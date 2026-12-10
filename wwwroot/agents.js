@@ -4,7 +4,8 @@
 'use strict';
 
 const refreshMilliseconds = 5000;
-const statusLabels = { queued: 'WAITING', running: 'WORKING', done: 'DONE', failed: 'FAILED', cancelled: 'CANCELLED', stopped: 'STOPPED' };
+const statusLabels = { queued: 'WAITING', running: 'WORKING', paused: 'PAUSED', done: 'DONE', failed: 'FAILED', cancelled: 'CANCELLED', stopped: 'STOPPED' };
+const activeStatuses = ['queued', 'running', 'paused'];
 const characterHelpTexts = {
     b: 'Closure B\'s whole character. An optional first line "name: …" sets the name on his cards. Keep it short: haven reads it at the start of every job. Applies from the next job.',
     a: 'Closure A\'s persona, her system prompt. Applies from her next reply (the first one re-reads her whole prompt once).',
@@ -65,8 +66,8 @@ async function loadJobs() {
     for (const job of jobs) listFragment.appendChild(createJobRow(job));
     if (jobs.length === 0) addElement(listFragment, 'span', 'readout-empty', 'no jobs yet · Closure hands them out with dispatch_job, or start_goal after a /goal');
     jobListElement.replaceChildren(listFragment);
-    const activeCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
-    document.getElementById('jobsNote').textContent = activeCount === 0 ? 'nothing running' : activeCount + ' waiting or running';
+    const activeCount = jobs.filter(job => activeStatuses.includes(job.status)).length;
+    document.getElementById('jobsNote').textContent = activeCount === 0 ? 'nothing running' : activeCount + ' waiting, running or paused';
 }
 
 function addDetailBlock(parentElement, label, text) {
@@ -86,7 +87,7 @@ async function openJob(jobId) {
     }
 
     const job = jobView.job;
-    selectedJobFinished = !(job.status === 'queued' || job.status === 'running');
+    selectedJobFinished = !activeStatuses.includes(job.status);
     document.getElementById('detailHeading').textContent = '#' + job.id + ' · ' + job.title.toUpperCase();
     document.getElementById('detailNote').textContent = statusLabels[job.status] || job.status;
     const detailElement = document.getElementById('jobDetail');
@@ -95,12 +96,17 @@ async function openJob(jobId) {
     if (job.kind === 'goal') addDetailBlock(detailElement, 'GOAL', 'workspace/' + job.goalFolder + '\nDone when this exits 0: ' + job.goalCheck + '\nBudget: ' + job.goalMaximumRounds + ' rounds or ' + job.goalMaximumMinutes + ' min');
     if (job.kind === 'team') addDetailBlock(detailElement, 'TEAM', (job.goalFolder ? 'workspace/' + job.goalFolder + ' · branch rhodes-team-' + job.id : 'read-only') + (job.goalCheck ? '\nCheck: ' + job.goalCheck : '') + '\nBudget: ' + job.goalMaximumRounds + ' rounds or ' + job.goalMaximumMinutes + ' min');
     if (job.status === 'running') addDetailBlock(detailElement, 'RIGHT NOW', (jobView.activity || []).length > 0 ? jobView.activity.join('\n') : 'no turn running (between rounds, or waiting for the laptop)');
+    if (job.status === 'paused') addDetailBlock(detailElement, 'PAUSED', 'Stopped where it was; notes' + (job.kind === 'goal' ? ' and round count' : '') + ' are kept. RESUME puts it back in the queue. Paused time doesn\'t count against the time budget.');
     addDetailBlock(detailElement, 'BRIEF', job.brief);
+    addDetailBlock(detailElement, 'YOUR MESSAGES', jobView.messages);
     addDetailBlock(detailElement, 'LAST CHECK', job.lastCheckOutput);
     addDetailBlock(detailElement, 'NOTES', jobView.notes);
     addDetailBlock(detailElement, 'TEAM CHANNEL', jobView.channel);
     addDetailBlock(detailElement, 'REPORT', job.report);
-    document.getElementById('cancelJobButton').hidden = !(job.status === 'queued' || job.status === 'running');
+    document.getElementById('cancelJobButton').hidden = !activeStatuses.includes(job.status);
+    document.getElementById('pauseJobButton').hidden = !(job.status === 'queued' || job.status === 'running');
+    document.getElementById('resumeJobButton').hidden = job.status !== 'paused';
+    document.getElementById('jobMessageArea').hidden = !activeStatuses.includes(job.status);
     detailPanel.hidden = false;
     jobListElement.querySelectorAll('.trigger-row-item').forEach(rowElement => rowElement.classList.toggle('selected', rowElement.id === 'job-' + jobId));
 }
@@ -121,6 +127,41 @@ document.getElementById('cancelJobButton').addEventListener('click', async () =>
     }
     openJob(selectedJobId);
     loadJobs();
+});
+
+async function runJobAction(actionName, failureTitle) {
+    if (selectedJobId === null) return;
+    try {
+        await fetchJson('/jobs/' + selectedJobId + '/' + actionName, { method: 'POST' });
+    } catch (actionError) {
+        await showNotice(failureTitle, actionError.message);
+    }
+    openJob(selectedJobId);
+    loadJobs();
+}
+
+document.getElementById('pauseJobButton').addEventListener('click', () => runJobAction('pause', "COULDN'T PAUSE"));
+document.getElementById('resumeJobButton').addEventListener('click', () => runJobAction('resume', "COULDN'T RESUME"));
+
+document.getElementById('sendJobMessageButton').addEventListener('click', async () => {
+    const messageInput = document.getElementById('jobMessageInput');
+    const messageText = messageInput.value.trim();
+    if (selectedJobId === null || !messageText) return;
+    const sendButton = document.getElementById('sendJobMessageButton');
+    sendButton.disabled = true;
+    try {
+        await fetchJson('/jobs/' + selectedJobId + '/message', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: messageText }),
+        });
+        messageInput.value = '';
+    } catch (sendError) {
+        await showNotice("COULDN'T SEND", sendError.message);
+    } finally {
+        sendButton.disabled = false;
+    }
+    openJob(selectedJobId);
 });
 
 // ---------- engine ----------

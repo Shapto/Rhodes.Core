@@ -204,6 +204,8 @@ public sealed partial class ChatLoop
         var partialTurn = new PartialTurn();
         ToolContext.CurrentConversationId = conversation.Id;
         ToolContext.EmitEvent = onEvent;
+        // The chat's AUTO-APPROVE toggle covers everything this turn starts (Little Handy included).
+        Rhodes.Core.Approvals.ApprovalService.AutoApproveCheck = () => conversation.AutoApprove;
         ToolContext.ReadMemoryIds = [];
         ToolContext.ViewedSkillNames = [];
         try

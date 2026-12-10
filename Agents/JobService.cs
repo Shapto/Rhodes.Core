@@ -104,6 +104,32 @@ public sealed partial class JobService : BackgroundService
     }
 
     /// <summary>
+    /// Pauses a job: a running one stops where it is (its notes and, for a goal, its round count are kept) and the queue
+    /// moves on. It stays paused until Resume, which puts it back in the queue.
+    /// </summary>
+    public bool Pause(long jobId)
+    {
+        var paused = jobStore.Pause(jobId);
+        if (paused && runningJobs.TryGetValue(jobId, out var jobCancellation))
+        {
+            jobCancellation.Cancel();
+        }
+
+        return paused;
+    }
+
+    public bool Resume(long jobId)
+    {
+        var resumed = jobStore.Resume(jobId);
+        if (resumed)
+        {
+            Signal();
+        }
+
+        return resumed;
+    }
+
+    /// <summary>
     /// Why queued jobs aren't running, for the pages; null when nothing is waiting or one is running.
     /// </summary>
     public string? DescribeWait()
@@ -201,6 +227,8 @@ public sealed partial class JobService : BackgroundService
         var engineName = endpoint?.Name ?? "laptop";
         using var jobCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         runningJobs[job.Id] = jobCancellation;
+        // Started from an AUTO-APPROVE chat or an IDE turn: the whole job (every round, its helpers) runs without cards.
+        ApprovalService.SkipApprovals = jobStore.IsAutoApproved(job.Id);
         jobStore.MarkStarted(job.Id, engineName);
         helperEngine.SetBusy(endpoint is not null, $"job #{job.Id}: {job.Title}");
         logger.LogInformation("Job {JobId} ({Kind}) \"{Title}\" starting on {Engine}", job.Id, job.Kind, job.Title, engineName);
@@ -275,6 +303,7 @@ public sealed partial class JobService : BackgroundService
         jobText.AppendLine(ContextAdvice);
         jobText.AppendLine();
         jobText.AppendLine(job.Brief);
+        AppendMessagesFromShapto(jobText, job.Id);
         if (notes.Length > 0)
         {
             jobText.AppendLine();
@@ -382,6 +411,7 @@ public sealed partial class JobService : BackgroundService
         jobText.AppendLine(ContextAdvice);
         jobText.AppendLine();
         jobText.AppendLine(job.Brief);
+        AppendMessagesFromShapto(jobText, job.Id);
         if (lastCheckOutput.Length > 0)
         {
             jobText.AppendLine();
@@ -398,6 +428,22 @@ public sealed partial class JobService : BackgroundService
 
         var tools = BuildTools(job, endpoint, ReadToolNames.Concat(GoalWriteToolNames));
         return new WorkerRequest(jobText.ToString(), tools, ThinkingLevel.Code, GoalRoundMaximumSteps, null, "closure b", FallBackToLaptop: false, NotesPath: jobStore.NotesPath(job.Id), ActivityKey: WorkerActivity.KeyFor(job.Id, "Little Handy"));
+    }
+
+    /// <summary>
+    /// Shapto's messages sent while the job ran (from the Closure B page), in full: they come after the brief and win over it.
+    /// </summary>
+    private void AppendMessagesFromShapto(StringBuilder jobText, long jobId)
+    {
+        var messages = jobStore.ReadMessagesFromShapto(jobId);
+        if (messages.Length == 0)
+        {
+            return;
+        }
+
+        jobText.AppendLine();
+        jobText.AppendLine("Messages from Shapto, sent while this job was running. Where they disagree with the brief or your earlier plan, they win:");
+        jobText.AppendLine(messages);
     }
 
     private void FinishGoal(Job job, string status, string outcome, string lastReport, string lastCheckOutput)

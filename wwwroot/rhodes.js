@@ -36,6 +36,9 @@ let reviewDefault = 'auto';
 let reviewSetting = 'auto';
 // True when the mode was picked by hand for a chat that doesn't exist yet: the first message saves it with the chat.
 let reviewPickedForNewChat = false;
+// The chat's AUTO-APPROVE toggle. New chats start with it off; picked before the chat exists, it's saved with the first message.
+let autoApproveSetting = false;
+let autoApprovePickedForNewChat = false;
 let activeTurnController = null;
 // The chat the running turn belongs to (known once the core sends its id), and whether Stop was pressed before that.
 let activeTurnConversationId = null;
@@ -718,6 +721,8 @@ function startNewChat() {
     stopEditingLastMessage(false);
     reviewPickedForNewChat = false;
     showReviewSetting(reviewDefault);
+    autoApprovePickedForNewChat = false;
+    showAutoApproveSetting(false);
     messagesElement.replaceChildren();
     showTitle(null);
     showContext(null, null, null);
@@ -812,6 +817,8 @@ async function loadConversation(conversationId) {
     messagesElement.replaceChildren(...newMessagesContainer.childNodes);
     reviewPickedForNewChat = false;
     showReviewSetting(conversationView.reviewMode);
+    autoApprovePickedForNewChat = false;
+    showAutoApproveSetting(Boolean(conversationView.autoApprove));
     showTitle(conversationView.title);
     showContext(conversationView.contextTokens, conversationView.contextLimit, conversationView.contextSplit);
     showReplyStatistics(lastStatistics);
@@ -1078,6 +1085,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                     storeConversationId(chatEvent.text);
                     // The chat exists now and saved the picked mode with it; later picks go straight to the chat.
                     reviewPickedForNewChat = false;
+                    autoApprovePickedForNewChat = false;
                 }
                 if (stopRequestedEarly && activeTurnController === turnController) {
                     stopRequestedEarly = false;
@@ -1231,6 +1239,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 client: 'test page',
                 thinking: thinkingSetting,
                 review: currentConversationId || !reviewPickedForNewChat ? null : reviewSetting,
+                autoApprove: currentConversationId || !autoApprovePickedForNewChat ? null : autoApproveSetting,
                 conversationId: currentConversationId,
                 attachmentIds: regenerate ? [] : attachmentIds,
                 regenerate: Boolean(regenerate),
@@ -1406,6 +1415,33 @@ document.querySelectorAll('.review-option').forEach(optionButton => {
     });
 });
 loadReviewDefault();
+
+function showAutoApproveSetting(enabled) {
+    autoApproveSetting = enabled;
+    document.querySelectorAll('.approve-option').forEach(optionButton => optionButton.setAttribute('aria-checked', String((optionButton.dataset.value === 'auto') === autoApproveSetting)));
+}
+
+document.querySelectorAll('.approve-option').forEach(optionButton => {
+    optionButton.addEventListener('click', async () => {
+        const previousSetting = autoApproveSetting;
+        showAutoApproveSetting(optionButton.dataset.value === 'auto');
+        if (!currentConversationId) {
+            autoApprovePickedForNewChat = true;
+            return;
+        }
+        try {
+            const response = await fetch('/chats/' + currentConversationId + '/auto-approve', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: autoApproveSetting }),
+            });
+            if (!response.ok) throw new Error(await readErrorText(response));
+        } catch (error) {
+            showAutoApproveSetting(previousSetting);
+            await showNotice('APPROVE', error.message);
+        }
+    });
+});
 
 document.querySelectorAll('.think-option').forEach(optionButton => {
     optionButton.addEventListener('click', () => {

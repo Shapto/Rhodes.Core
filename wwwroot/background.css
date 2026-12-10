@@ -29,6 +29,11 @@
         color: var(--accent);
     }
 
+    /* Stopped, failed or cancelled: the dot turns the warning colour, so an overnight goal that didn't pass stands out. */
+    .job-notice.job-notice-unfinished .dot {
+        color: var(--warning);
+    }
+
     .job-notice > span:nth-child(2) {
         flex: 1;
         min-width: 0;

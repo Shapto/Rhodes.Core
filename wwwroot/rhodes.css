@@ -1174,7 +1174,8 @@ textarea {
 }
 
 .think-option,
-.review-option {
+.review-option,
+.approve-option {
     min-height: 30px;
     padding: 0 10px;
     border: 1px solid var(--line);
@@ -1185,10 +1186,17 @@ textarea {
 }
 
     .think-option[aria-checked="true"],
-    .review-option[aria-checked="true"] {
+    .review-option[aria-checked="true"],
+    .approve-option[aria-checked="true"] {
         border-color: var(--accent);
         background: var(--chip);
         color: var(--accent);
+    }
+
+    /* AUTO-APPROVE on is shown in the warning colour, so a fully autonomous chat is obvious at a glance. */
+    .approve-option.auto[aria-checked="true"] {
+        border-color: var(--warning);
+        color: var(--warning);
     }
 
 .context-row {

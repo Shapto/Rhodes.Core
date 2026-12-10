@@ -32,6 +32,12 @@ public sealed class Conversation
     /// </summary>
     public string? ReviewMode { get; set; }
 
+    /// <summary>
+    /// The chat's AUTO-APPROVE toggle: when on, her tools run without approval cards, like Claude Code's auto mode.
+    /// Read at each approval, so flipping it mid-turn applies to the next card.
+    /// </summary>
+    public bool AutoApprove { get; set; }
+
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.Now;
 
     public List<JsonObject> Messages { get; } = [];
@@ -63,9 +69,11 @@ public sealed class Conversation
     public int LastMemoryCharacters { get; set; }
 }
 
-public sealed record ChatRequest(string Message, string? Client, string? Thinking, string? ConversationId, IReadOnlyList<string>? AttachmentIds, bool? Regenerate, string? Review = null);
+public sealed record ChatRequest(string Message, string? Client, string? Thinking, string? ConversationId, IReadOnlyList<string>? AttachmentIds, bool? Regenerate, string? Review = null, bool? AutoApprove = null);
 
 public sealed record ReviewChoice(string Mode);
+
+public sealed record AutoApproveChoice(bool Enabled);
 
 /// <summary>
 /// What Shapto's last message said and which files it had, after the turn was removed to run it again,

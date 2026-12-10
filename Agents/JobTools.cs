@@ -62,7 +62,7 @@ public sealed class DispatchJobTool : ICoreTool
             return Task.FromResult("Queued (test run: nothing was dispatched).");
         }
 
-        var jobId = jobStore.Create(JobKinds.Job, title.Length > 80 ? title[..80] : title, brief, ToolContext.CurrentConversationId);
+        var jobId = jobStore.Create(JobKinds.Job, title.Length > 80 ? title[..80] : title, brief, ToolContext.CurrentConversationId, autoApprove: ApprovalService.IsAutoApprovingNow);
         jobService.Signal();
         return Task.FromResult($"Job #{jobId} is queued for Closure B. His report reaches you in a later turn; check_job {jobId} shows progress meanwhile.");
     }
@@ -81,8 +81,9 @@ public sealed class DispatchJobTool : ICoreTool
 /// </summary>
 public sealed class StartGoalTool : ICoreTool, IApprovalRequired
 {
-    private const int DefaultMaximumRounds = 8;
-    private const int DefaultMaximumMinutes = 60;
+    // Big on purpose: a goal can run overnight. It still ends early the moment the check passes or it stops making progress.
+    private const int DefaultMaximumRounds = 100;
+    private const int DefaultMaximumMinutes = 720;
 
     private readonly JobStore jobStore;
     private readonly JobService jobService;
@@ -112,8 +113,8 @@ public sealed class StartGoalTool : ICoreTool, IApprovalRequired
             ["objective"] = new JsonObject { ["type"] = "string", ["description"] = "What has to be true at the end, with every detail he needs (he can't see this chat)." },
             ["folder"] = new JsonObject { ["type"] = "string", ["description"] = "The workspace folder he works in, as list_files shows it, e.g. \"Gungnir\"." },
             ["check_command"] = new JsonObject { ["type"] = "string", ["description"] = "One command run in that folder whose exit code 0 means done, e.g. \"dotnet build -warnaserror\" or \"dotnet test\". No && or pipes." },
-            ["maximum_rounds"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 30, ["description"] = "Default 8." },
-            ["maximum_minutes"] = new JsonObject { ["type"] = "integer", ["minimum"] = 5, ["maximum"] = 480, ["description"] = "Default 60." },
+            ["maximum_rounds"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 200, ["description"] = "Default 100. Leave it out unless Shapto asks for a limit: the goal ends early anyway once the check passes or it stops making progress." },
+            ["maximum_minutes"] = new JsonObject { ["type"] = "integer", ["minimum"] = 5, ["maximum"] = 1440, ["description"] = "Default 720 (12 hours). Leave it out unless Shapto asks for a limit." },
         },
         ["required"] = new JsonArray("title", "objective", "folder", "check_command"),
     };
@@ -143,7 +144,7 @@ public sealed class StartGoalTool : ICoreTool, IApprovalRequired
     public Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)
     {
         var goal = Read(arguments);
-        var jobId = jobStore.Create(JobKinds.Goal, goal.Title, goal.Objective, ToolContext.CurrentConversationId, goal.FolderRelative, goal.CheckCommand, goal.MaximumRounds, goal.MaximumMinutes);
+        var jobId = jobStore.Create(JobKinds.Goal, goal.Title, goal.Objective, ToolContext.CurrentConversationId, goal.FolderRelative, goal.CheckCommand, goal.MaximumRounds, goal.MaximumMinutes, ApprovalService.IsAutoApprovingNow);
         jobService.Signal();
         return Task.FromResult($"Goal #{jobId} started: Closure B works in workspace/{goal.FolderRelative} until \"{goal.CheckCommand}\" passes ({goal.MaximumRounds} rounds or {goal.MaximumMinutes} min at most). The result reaches you in a later turn; check_job {jobId} shows progress.");
     }
@@ -172,8 +173,8 @@ public sealed class StartGoalTool : ICoreTool, IApprovalRequired
             throw new ToolArgumentException("The check must be one plain command: no &&, ;, pipes or redirection. Put several steps in a script in the folder and run that.");
         }
 
-        var maximumRounds = ToolArguments.GetOptionalInteger(arguments, "maximum_rounds", DefaultMaximumRounds, 1, 30);
-        var maximumMinutes = ToolArguments.GetOptionalInteger(arguments, "maximum_minutes", DefaultMaximumMinutes, 5, 480);
+        var maximumRounds = ToolArguments.GetOptionalInteger(arguments, "maximum_rounds", DefaultMaximumRounds, 1, 200);
+        var maximumMinutes = ToolArguments.GetOptionalInteger(arguments, "maximum_minutes", DefaultMaximumMinutes, 5, 1440);
         return new GoalInput(title.Length > 80 ? title[..80] : title, objective, folderRelative, checkCommand, maximumRounds, maximumMinutes);
     }
 }
@@ -321,8 +322,9 @@ public static class JobText
 /// </summary>
 public sealed class StartTeamJobTool : ICoreTool, IApprovalRequired
 {
-    private const int DefaultMaximumRounds = 6;
-    private const int DefaultMaximumMinutes = 90;
+    // Big on purpose, like goals: it still stops early when two rounds in a row bring nothing new.
+    private const int DefaultMaximumRounds = 30;
+    private const int DefaultMaximumMinutes = 720;
 
     private readonly JobStore jobStore;
     private readonly JobService jobService;
@@ -354,8 +356,8 @@ public sealed class StartTeamJobTool : ICoreTool, IApprovalRequired
             ["folder"] = new JsonObject { ["type"] = "string", ["description"] = "Optional: the workspace folder to change code in, e.g. \"Gungnir\". Leave out for read-only work." },
             ["check_command"] = new JsonObject { ["type"] = "string", ["description"] = "Optional: one plain command Rhodes runs after each round, in the folder, e.g. \"dotnet test\" or \"bash bench.sh\"." },
             ["check_mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("pass", "score"), ["description"] = "pass: exit code 0 is good (default). score: the last number it prints, lower is better; only rounds that beat the best are kept." },
-            ["maximum_rounds"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 20, ["description"] = "Default 6." },
-            ["maximum_minutes"] = new JsonObject { ["type"] = "integer", ["minimum"] = 10, ["maximum"] = 480, ["description"] = "Default 90." },
+            ["maximum_rounds"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 100, ["description"] = "Default 30. Leave it out unless Shapto asks for a limit: it stops early when rounds bring nothing new." },
+            ["maximum_minutes"] = new JsonObject { ["type"] = "integer", ["minimum"] = 10, ["maximum"] = 1440, ["description"] = "Default 720 (12 hours). Leave it out unless Shapto asks for a limit." },
         },
         ["required"] = new JsonArray("title", "brief"),
     };
@@ -398,7 +400,7 @@ public sealed class StartTeamJobTool : ICoreTool, IApprovalRequired
             return Task.FromResult("Started (test run: nothing was queued).");
         }
 
-        var jobId = jobStore.Create(JobKinds.Team, teamInput.Title, teamInput.Brief, ToolContext.CurrentConversationId, teamInput.FolderRelative, teamInput.CheckCommand, teamInput.MaximumRounds, teamInput.MaximumMinutes);
+        var jobId = jobStore.Create(JobKinds.Team, teamInput.Title, teamInput.Brief, ToolContext.CurrentConversationId, teamInput.FolderRelative, teamInput.CheckCommand, teamInput.MaximumRounds, teamInput.MaximumMinutes, ApprovalService.IsAutoApprovingNow);
         jobStore.SaveTeamState(new TeamJobState(jobId, teamInput.CheckCommand is null ? "none" : teamInput.CheckMode, null, null, null, null, 0));
         jobService.Signal();
         return Task.FromResult($"Team job #{jobId} started: you and Little Handy work on it in rounds ({teamInput.MaximumRounds} at most). Your turns in it run in the background while Shapto is quiet. The result reaches you in a later turn; check_job {jobId} shows the channel.");
@@ -433,8 +435,8 @@ public sealed class StartTeamJobTool : ICoreTool, IApprovalRequired
         }
 
         var checkMode = ToolArguments.GetOptionalString(arguments, "check_mode")?.Trim().ToLowerInvariant() == "score" ? "score" : "pass";
-        var maximumRounds = ToolArguments.GetOptionalInteger(arguments, "maximum_rounds", DefaultMaximumRounds, 1, 20);
-        var maximumMinutes = ToolArguments.GetOptionalInteger(arguments, "maximum_minutes", DefaultMaximumMinutes, 10, 480);
+        var maximumRounds = ToolArguments.GetOptionalInteger(arguments, "maximum_rounds", DefaultMaximumRounds, 1, 100);
+        var maximumMinutes = ToolArguments.GetOptionalInteger(arguments, "maximum_minutes", DefaultMaximumMinutes, 10, 1440);
         return new TeamInput(title.Length > 80 ? title[..80] : title, brief, folderRelative, checkCommand, checkMode, maximumRounds, maximumMinutes);
     }
 }
