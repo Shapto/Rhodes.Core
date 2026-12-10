@@ -2,8 +2,8 @@
 
 namespace Rhodes.Core.Chat;
 
-public sealed record DisplayMessage(int Index, string Role, string Text, string? Reasoning, string? ToolName, JsonNode? Attachments, string? SentAt, JsonNode? Statistics, JsonNode? Questions, bool Pinned);
-public sealed record ConversationView(string Id, string Title, string Summary, int SummaryCoversThrough, int? ContextTokens, int ContextLimit, ContextSplit? ContextSplit, IReadOnlyList<DisplayMessage> Messages, string? ReviewMode = null, bool AutoApprove = false);
+public sealed record DisplayMessage(int Index, string Role, string Text, string? Reasoning, string? ToolName, JsonNode? Attachments, string? SentAt, JsonNode? Statistics, JsonNode? Questions, bool Pinned, string? AnsweredBy = null);
+public sealed record ConversationView(string Id, string Title, string Summary, int SummaryCoversThrough, int? ContextTokens, int ContextLimit, ContextSplit? ContextSplit, IReadOnlyList<DisplayMessage> Messages, string? ReviewMode = null, bool AutoApprove = false, string TalkTo = Conversation.TalkToA);
 
 /// <summary>
 /// Hands out one shared Conversation object per chat id, loading it from rhodes.db the first time.
@@ -104,10 +104,11 @@ public sealed class ConversationManager
                 GetString(message["rhodes_sent_at"]),
                 message["rhodes_statistics"]?.DeepClone(),
                 message["rhodes_questions"]?.DeepClone(),
-                message["rhodes_pinned"] is JsonValue pinnedValue && pinnedValue.TryGetValue<bool>(out var isPinned) && isPinned))
+                message["rhodes_pinned"] is JsonValue pinnedValue && pinnedValue.TryGetValue<bool>(out var isPinned) && isPinned,
+                GetString(message["rhodes_answered_by"])))
             .Where(displayMessage => displayMessage.Text.Length > 0 || displayMessage.Reasoning is not null || displayMessage.Attachments is JsonArray { Count: > 0 } || displayMessage.Questions is not null)
             .ToList();
-        return new ConversationView(conversation.Id, conversation.Title, conversation.Summary, conversation.SummaryCoversThrough, conversation.LastContextTokens, contextLimit, EstimateContextSplit(conversation), displayMessages, conversation.ReviewMode, conversation.AutoApprove);
+        return new ConversationView(conversation.Id, conversation.Title, conversation.Summary, conversation.SummaryCoversThrough, conversation.LastContextTokens, contextLimit, EstimateContextSplit(conversation), displayMessages, conversation.ReviewMode, conversation.AutoApprove, conversation.TalkTo);
     }
 
     /// <summary>

@@ -24,7 +24,8 @@ public sealed partial class SkillReviewService : BackgroundService
     private const int MinimumToolResults = 4;
     private const int MaximumTranscriptCharacters = 40000;
     private const int MaximumToolArgumentCharacters = 200;
-    private const int MaximumToolResultCharacters = 400;
+    // Long enough that the writer can see what a command actually showed, instead of only that it ran.
+    private const int MaximumToolResultCharacters = 1200;
     private const int MaximumRelatedSkills = 3;
     private const int MaximumProposalsPerReview = 2;
     private const string StateFileName = ".review-state.json";
@@ -49,10 +50,25 @@ public sealed partial class SkillReviewService : BackgroundService
         everything from the old version that's still right, plus the new lesson.
         Most stretches need nothing; an empty list is the right answer then.
 
+        Evidence. A skill is only as good as what the conversation actually proved, so:
+        - Only two things count as evidence: Shapto's own words, and tool results that show the thing. Lines starting with
+          "Closure:" are her claims and guesses; they back nothing up unless a tool result or Shapto confirms them. A result
+          marked FAILED proved nothing beyond the failure.
+        - Facts about one machine (ports, container and service names, paths, IPs, versions, what runs where) go in only when a
+          tool result shows them, and then as an example ("on haven, 19999 was ..."), never as a general rule. If something was
+          left unverified, leave it out, or write it as unverified together with the command that would check it.
+        - Never add a step, check or command that didn't happen in the conversation, however sensible it seems.
+        - One case is not a policy. Write what happened and what worked ("when sudo -n failed, she reported the gap instead of
+          guessing"), not a rule broader than that, unless Shapto said it as a rule.
+        - Anything with sudo, deleting, firewall or network changes, or secrets: only as "hand it to Shapto to run", with the
+          safeguards exactly as they were in the conversation.
+        - Before answering, go through every line of the skill and find the message that shows it. Delete every line you can't
+          point to. List what you kept in "evidence": a few words per rule, naming Shapto's message or the tool result.
+
         Reply with only JSON, no other text:
         {"skills": [
-          {"action": "update", "name": "existing-skill-name", "description": "one line: when to use it", "content": "the whole new text", "reason": "Shapto said ..."},
-          {"action": "create", "name": "new-skill-name", "description": "one line: when to use it", "content": "the guide", "reason": "worked out how to ..."}
+          {"action": "update", "name": "existing-skill-name", "description": "one line: when to use it", "content": "the whole new text", "reason": "Shapto said ...", "evidence": ["rule about X: Shapto's message 'don't ...'", "step Y: the df -h result"]},
+          {"action": "create", "name": "new-skill-name", "description": "one line: when to use it", "content": "the guide", "reason": "worked out how to ...", "evidence": ["..."]}
         ]}
         """;
 
@@ -66,6 +82,7 @@ public sealed partial class SkillReviewService : BackgroundService
     private readonly HeartbeatRunner heartbeatRunner;
     private readonly ChatTitlingService chatTitlingService;
     private readonly Memory.MemoryReviewer memoryReviewer;
+    private readonly SkillVerifier skillVerifier;
     private readonly ILogger<SkillReviewService> logger;
     private readonly TimeSpan quietTime;
     private readonly bool enabled;
@@ -77,7 +94,7 @@ public sealed partial class SkillReviewService : BackgroundService
     private string? lastError;
     private string? lastOutcome;
 
-    public SkillReviewService(SkillStore skillStore, LmStudioClient lmStudioClient, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, Triggers.TriggerService triggerService, HeartbeatRunner heartbeatRunner, ChatTitlingService chatTitlingService, Memory.MemoryReviewer memoryReviewer, IConfiguration configuration, ILogger<SkillReviewService> logger)
+    public SkillReviewService(SkillStore skillStore, LmStudioClient lmStudioClient, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, Triggers.TriggerService triggerService, HeartbeatRunner heartbeatRunner, ChatTitlingService chatTitlingService, Memory.MemoryReviewer memoryReviewer, SkillVerifier skillVerifier, IConfiguration configuration, ILogger<SkillReviewService> logger)
     {
         this.skillStore = skillStore;
         this.lmStudioClient = lmStudioClient;
@@ -89,6 +106,7 @@ public sealed partial class SkillReviewService : BackgroundService
         this.heartbeatRunner = heartbeatRunner;
         this.chatTitlingService = chatTitlingService;
         this.memoryReviewer = memoryReviewer;
+        this.skillVerifier = skillVerifier;
         this.logger = logger;
         quietTime = TimeSpan.FromMinutes(configuration.GetValue("Skills:ReviewAfterQuietMinutes", 10));
         enabled = configuration.GetValue("Skills:BackgroundReview", true);
@@ -183,6 +201,7 @@ public sealed partial class SkillReviewService : BackgroundService
             var source = "review of: " + (conversation.Title.Length > 0 ? conversation.Title : conversation.Id);
             var pendingNames = skillStore.ListProposals().Select(proposal => proposal.Name).ToHashSet();
             var added = 0;
+            var addedProposalIds = new List<string>();
             foreach (var (action, name, description, content, reason) in proposals.Take(MaximumProposalsPerReview))
             {
                 if (pendingNames.Contains(name))
@@ -192,7 +211,7 @@ public sealed partial class SkillReviewService : BackgroundService
 
                 try
                 {
-                    skillStore.AddProposal(action, name, description, content, reason, source, conversation.Id, fromIndex, toIndex);
+                    addedProposalIds.Add(skillStore.AddProposal(action, name, description, content, reason, source, conversation.Id, fromIndex, toIndex).Id);
                     pendingNames.Add(name);
                     added++;
                 }
@@ -203,6 +222,12 @@ public sealed partial class SkillReviewService : BackgroundService
             }
 
             SaveState(conversation.Id, toIndex);
+            foreach (var proposalId in addedProposalIds)
+            {
+                progress = "checking a proposal against its chat";
+                await CheckAndFixAsync(proposalId, reviewCancellation.Token);
+            }
+
             lastRunAt = DateTimeOffset.Now;
             lastError = null;
             lastOutcome = added == 0 ? "nothing to change" : $"{added} proposal{(added == 1 ? "" : "s")} waiting";
@@ -214,6 +239,26 @@ public sealed partial class SkillReviewService : BackgroundService
             activityTracker.ChatStarted -= StopReview;
             progress = "";
             runRequested = false;
+        }
+    }
+
+    /// <summary>
+    /// Runs VERIFY on a new proposal by itself, and FIX FROM CHECK once when the check found claims the chat doesn't back up
+    /// or anything risky, then VERIFY again, so Shapto first sees the fixed text with its check. A chat starting stops it; the
+    /// proposal then just waits with whatever step it reached, and the buttons on the page still work.
+    /// </summary>
+    private async Task CheckAndFixAsync(string proposalId, CancellationToken cancellationToken)
+    {
+        var firstCheck = await skillVerifier.VerifyAsync(proposalId, cancellationToken);
+        if (firstCheck.Result is not SkillVerification verification || !verification.Findings.Any(finding => finding.Kind is "unsupported" or "risky") && verification.MissingPaths.Count == 0)
+        {
+            return;
+        }
+
+        var revision = await skillVerifier.ReviseAsync(proposalId, cancellationToken);
+        if (revision.Problem is null)
+        {
+            await skillVerifier.VerifyAsync(proposalId, cancellationToken);
         }
     }
 
@@ -275,6 +320,15 @@ public sealed partial class SkillReviewService : BackgroundService
             var action = GetString(skillNode["action"])?.Trim().ToLowerInvariant() ?? "";
             var content = GetString(skillNode["content"])?.Trim() ?? "";
             var reason = GetString(skillNode["reason"])?.Trim() ?? "";
+            var evidenceLines = (skillNode["evidence"] as JsonArray ?? [])
+                .Select(GetString)
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .ToList();
+            if (evidenceLines.Count > 0)
+            {
+                // Shown as the stated reason, so VERIFY can check the writer's own pointers too.
+                reason += "\nEvidence: " + string.Join("; ", evidenceLines);
+            }
             var existing = skillStore.Read(name);
             // A "create" for a name that exists is an update of it; an "update" of a skill that doesn't exist is a new one.
             action = existing is null ? "create" : "update";
@@ -319,7 +373,9 @@ public sealed partial class SkillReviewService : BackgroundService
 
                     break;
                 case "tool":
-                    builder.Append("[").Append(GetString(message["rhodes_tool_name"]) ?? "tool").Append(" result] ").AppendLine(Shorten(GetString(message["content"]) ?? "", MaximumToolResultCharacters));
+                    var resultText = GetString(message["content"]) ?? "";
+                    var failed = resultText.StartsWith("Error", StringComparison.OrdinalIgnoreCase) || resultText.StartsWith("Warning", StringComparison.OrdinalIgnoreCase) || FailedExitPattern().IsMatch(resultText);
+                    builder.Append("[").Append(GetString(message["rhodes_tool_name"]) ?? "tool").Append(failed ? " result, FAILED] " : " result] ").AppendLine(Shorten(resultText, MaximumToolResultCharacters));
                     break;
             }
 
@@ -393,4 +449,8 @@ public sealed partial class SkillReviewService : BackgroundService
 
     [GeneratedRegex(@"[a-z0-9]{4,}")]
     private static partial Regex WordPattern();
+
+    // "exit code 1", "Exit code: 255", "exited with 2": any non-zero exit.
+    [GeneratedRegex(@"exit(?:ed)?(?: with)?(?: code)?:? ?[1-9]\d*", RegexOptions.IgnoreCase)]
+    private static partial Regex FailedExitPattern();
 }

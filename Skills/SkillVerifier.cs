@@ -80,10 +80,12 @@ public sealed partial class SkillVerifier
     private readonly ActivityTracker activityTracker;
     private readonly ModelStatusMonitor modelStatusMonitor;
     private readonly ILogger<SkillVerifier> logger;
+    private readonly Tools.HavenConnection? havenConnection;
     private readonly SemaphoreSlim verifyGate = new(1, 1);
 
-    public SkillVerifier(SkillStore skillStore, LmStudioClient lmStudioClient, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, ILogger<SkillVerifier> logger)
+    public SkillVerifier(SkillStore skillStore, LmStudioClient lmStudioClient, ConversationStore conversationStore, ConversationManager conversationManager, ActivityTracker activityTracker, ModelStatusMonitor modelStatusMonitor, ILogger<SkillVerifier> logger, Tools.HavenConnection? havenConnection = null)
     {
+        this.havenConnection = havenConnection;
         this.skillStore = skillStore;
         this.lmStudioClient = lmStudioClient;
         this.conversationStore = conversationStore;
@@ -101,7 +103,7 @@ public sealed partial class SkillVerifier
         return RunExclusiveAsync(proposalId, requestCancellation, async (proposal, cancellationToken) =>
         {
             var (transcript, sourceNote) = FindSourceTranscript(proposal);
-            var missingPaths = FindMissingPaths(proposal.Content);
+            var missingPaths = await KeepMissingOnHavenAsync(FindMissingPaths(proposal.Content), cancellationToken);
             var answer = await AskVerifyAsync(proposal, transcript, cancellationToken);
             var verification = ReadVerification(answer, missingPaths, sourceNote, transcript is not null);
             if (!skillStore.SetVerification(proposal.Id, verification))
@@ -286,7 +288,7 @@ public sealed partial class SkillVerifier
 
         if (verification.MissingPaths.Count > 0)
         {
-            request.Append("- unsupported: these paths don't exist on Closure's computer (they may be on haven): ").AppendLine(string.Join(", ", verification.MissingPaths));
+            request.Append("- unsupported: these paths exist neither on Closure's computer nor on haven: ").AppendLine(string.Join(", ", verification.MissingPaths));
         }
 
         request.AppendLine().AppendLine(transcript is null ? "The conversation it came from is not available." : "The conversation it came from:\n" + transcript);
@@ -371,6 +373,35 @@ public sealed partial class SkillVerifier
         }
 
         return new SkillVerification(verdict, summary, findings, missingPaths, sourceNote, DateTimeOffset.Now);
+    }
+
+    /// <summary>
+    /// Of the paths missing on this computer, the ones that aren't on haven either: skills about haven name haven's paths
+    /// (/DATA/AppData, /mnt/SSDStorage), which only exist there. When haven doesn't answer, all of them are kept.
+    /// </summary>
+    private async Task<List<string>> KeepMissingOnHavenAsync(List<string> missingPaths, CancellationToken cancellationToken)
+    {
+        if (missingPaths.Count == 0 || havenConnection is null)
+        {
+            return missingPaths;
+        }
+
+        // Each path quoted for the shell; "~/" becomes "$HOME/" so it expands on haven.
+        var quotedPaths = missingPaths.Select(pathText => pathText.StartsWith("~/", StringComparison.Ordinal) ? "\"$HOME\"/'" + pathText[2..].Replace("'", "'\\''") + "'" : "'" + pathText.Replace("'", "'\\''") + "'");
+        var command = "for checked_path in " + string.Join(" ", quotedPaths) + "; do [ -e \"$checked_path\" ] && echo \"FOUND $checked_path\"; done; true";
+        var result = await havenConnection.RunAsync(command, TimeSpan.FromSeconds(15), cancellationToken);
+        if (result.Unreachable || result.TimedOut || result.ExitCode != 0)
+        {
+            return missingPaths;
+        }
+
+        var foundOnHaven = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.StartsWith("FOUND ", StringComparison.Ordinal))
+            .Select(line => line["FOUND ".Length..])
+            .ToHashSet();
+        return missingPaths
+            .Where(pathText => !foundOnHaven.Contains(pathText) && !foundOnHaven.Any(foundPath => pathText.StartsWith("~/", StringComparison.Ordinal) && foundPath.EndsWith("/" + pathText[2..], StringComparison.Ordinal)))
+            .ToList();
     }
 
     /// <summary>

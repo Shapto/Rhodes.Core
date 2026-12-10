@@ -122,7 +122,7 @@ function showVerification(verificationElement, proposal) {
         }
     }
     if (verification.missingPaths.length > 0) {
-        addElement(verificationElement, 'p', 'skill-missing-paths mono', 'Not on this laptop (or on haven): ' + verification.missingPaths.join(', '));
+        addElement(verificationElement, 'p', 'skill-missing-paths mono', 'Not found on this laptop or on haven: ' + verification.missingPaths.join(', '));
     }
     const needsFix = verification.verdict !== 'looks right' || verification.findings.some(finding => finding.kind !== 'supported');
     if (needsFix) {

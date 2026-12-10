@@ -242,21 +242,25 @@ public sealed class HavenContainerCheck : ITriggerCheck
 
     public string Title => "haven: container stopped or restarted";
 
-    public string Description => "With names: fires when one of them isn't running (once, until it's back). With *: fires when any container that was running stops. Both fire when a container restarted.";
+    public string Description => "With names: fires when one of them isn't running (once, until it's back). With *: fires when any container that was running stops. Both fire when a container restarted. A stop with a quiet exit code (by default 0 and 143: stopped on purpose, e.g. in CasaOS) doesn't fire.";
 
     public int DefaultIntervalMinutes => 10;
 
     public IReadOnlyList<TriggerField> Fields =>
     [
         new("containers", "Containers", "text", "*", "Names separated by commas (as haven_containers list shows them), or * for every container that's running now."),
+        new("quiet_exit_codes", "Quiet exit codes", "text", "0,143", "Exit codes that mean it was stopped on purpose, so they don't fire: 0 is a clean exit, 143 a normal docker stop. Crashes (1, 139…) and out-of-memory kills always fire. Empty to report every stop."),
     ];
+
+    // "Exited (137) 2 minutes ago" → 137.
+    private static readonly Regex ExitCodePattern = new(@"^Exited \((-?\d+)\)", RegexOptions.Compiled);
 
     private sealed record ContainerCursor(List<string> Running, Dictionary<string, int> Restarts);
 
     public async Task<TriggerCheckResult> RunAsync(TriggerDefinition trigger, CancellationToken cancellationToken)
     {
         var docker = havenConnection.DockerCommand;
-        var command = docker + " ps -a --format '{{.Names}}|{{.State}}|{{.Status}}'; echo '---'; " + docker + " inspect --format '{{.Name}}|{{.RestartCount}}' $(" + docker + " ps -aq)";
+        var command = docker + " ps -a --format '{{.Names}}|{{.State}}|{{.Status}}'; echo '---'; " + docker + " inspect --format '{{.Name}}|{{.RestartCount}}|{{.State.OOMKilled}}' $(" + docker + " ps -aq)";
         var result = await havenConnection.RunAsync(command, TimeSpan.FromSeconds(30), cancellationToken);
         if (result.Unreachable || result.TimedOut || result.ExitCode is not 0)
         {
@@ -268,10 +272,27 @@ public sealed class HavenContainerCheck : ITriggerCheck
             .Select(line => line.Split('|'))
             .Where(columns => columns.Length >= 3)
             .ToDictionary(columns => columns[0], columns => (State: columns[1], Status: columns[2]));
-        var restarts = (outputParts.Length > 1 ? outputParts[1] : "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        var inspectColumns = (outputParts.Length > 1 ? outputParts[1] : "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(line => line.Split('|'))
-            .Where(columns => columns.Length == 2 && int.TryParse(columns[1], out _))
-            .ToDictionary(columns => columns[0].TrimStart('/'), columns => int.Parse(columns[1]));
+            .Where(columns => columns.Length >= 2 && int.TryParse(columns[1], out _))
+            .ToList();
+        var restarts = inspectColumns.ToDictionary(columns => columns[0].TrimStart('/'), columns => int.Parse(columns[1]));
+        var outOfMemoryNames = inspectColumns
+            .Where(columns => columns.Length >= 3 && columns[2] == "true")
+            .Select(columns => columns[0].TrimStart('/'))
+            .ToHashSet();
+        var quietExitCodes = trigger.GetSetting("quiet_exit_codes", "0,143").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
+
+        // Stopped on purpose: exited with a quiet code and not killed for memory. Those don't fire.
+        bool StoppedOnPurpose(string name)
+        {
+            return containers.TryGetValue(name, out var container) && !outOfMemoryNames.Contains(name) && ExitCodePattern.Match(container.Status) is { Success: true } exitMatch && quietExitCodes.Contains(exitMatch.Groups[1].Value);
+        }
+
+        string DescribeStop(string name, string verb)
+        {
+            return containers.TryGetValue(name, out var container) ? $"{name} {verb} ({container.Status}{(outOfMemoryNames.Contains(name) ? ", killed for running out of memory" : "")})" : $"{name} is gone";
+        }
 
         var previous = ReadCursor(trigger.Cursor);
         var runningNow = containers.Where(container => container.Value.State == "running").Select(container => container.Key).ToList();
@@ -285,13 +306,13 @@ public sealed class HavenContainerCheck : ITriggerCheck
         {
             // Every container that was running last time and isn't now. Next check it's no longer in the running list,
             // so a container stopped on purpose is reported once, not forever.
-            problems = previous is null ? [] : previous.Running.Where(name => !runningNow.Contains(name)).Select(name => containers.TryGetValue(name, out var container) ? $"{name} stopped ({container.Status})" : $"{name} is gone").ToList();
+            problems = previous is null ? [] : previous.Running.Where(name => !runningNow.Contains(name) && !StoppedOnPurpose(name)).Select(name => DescribeStop(name, "stopped")).ToList();
             isEvent = true;
         }
         else
         {
             var watchedNames = watchSetting.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            problems = watchedNames.Where(name => !runningNow.Contains(name)).Select(name => containers.TryGetValue(name, out var container) ? $"{name} isn't running ({container.Status})" : $"there's no container named {name}").ToList();
+            problems = watchedNames.Where(name => !runningNow.Contains(name) && !StoppedOnPurpose(name)).Select(name => containers.ContainsKey(name) ? DescribeStop(name, "isn't running") : $"there's no container named {name}").ToList();
             restartedNames = restartedNames.Where(restartLine => watchedNames.Any(name => restartLine.StartsWith(name + " ", StringComparison.Ordinal))).ToList();
             isEvent = false;
         }
@@ -299,7 +320,10 @@ public sealed class HavenContainerCheck : ITriggerCheck
         var findings = problems.Concat(restartedNames).ToList();
         if (findings.Count == 0)
         {
-            return TriggerCheckResult.Ok($"{runningNow.Count} of {containers.Count} containers running", newCursor);
+            // Only the ones that were running last check, so each deliberate stop is mentioned once, not forever.
+            var quietStops = (previous?.Running ?? []).Where(name => !runningNow.Contains(name) && StoppedOnPurpose(name)).ToList();
+            var quietNote = quietStops.Count > 0 ? $" (stopped on purpose: {string.Join(", ", quietStops)})" : "";
+            return TriggerCheckResult.Ok($"{runningNow.Count} of {containers.Count} containers running{quietNote}", newCursor);
         }
 
         return TriggerCheckResult.Bad(string.Join("; ", findings), newCursor, isEvent || restartedNames.Count > 0);

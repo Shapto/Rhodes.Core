@@ -1175,7 +1175,8 @@ textarea {
 
 .think-option,
 .review-option,
-.approve-option {
+.approve-option,
+.talk-option {
     min-height: 30px;
     padding: 0 10px;
     border: 1px solid var(--line);
@@ -1187,7 +1188,8 @@ textarea {
 
     .think-option[aria-checked="true"],
     .review-option[aria-checked="true"],
-    .approve-option[aria-checked="true"] {
+    .approve-option[aria-checked="true"],
+    .talk-option[aria-checked="true"] {
         border-color: var(--accent);
         background: var(--chip);
         color: var(--accent);

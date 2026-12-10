@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Rhodes.Core.Approvals;
 using Rhodes.Core.Settings;
+using Rhodes.Core.Workspace;
 
 namespace Rhodes.Core.Tools
 {
@@ -153,6 +154,78 @@ namespace Rhodes.Core.Tools
             var exitCode = timedOut ? (int?)null : sshProcess.ExitCode;
             var unreachable = exitCode == 255 && UnreachableMessages.Any(message => outputText.Contains(message, StringComparison.OrdinalIgnoreCase));
             return new HavenResult(exitCode, timedOut, unreachable, stopwatch.Elapsed.TotalSeconds, Shorten(outputText));
+        }
+
+        /// <summary>
+        /// Copies one file between this computer and haven with scp, byte for byte. Nothing is shown or shortened on the
+        /// way, so a long file arrives whole. toHaven false copies remotePath on haven to localPath here.
+        /// </summary>
+        public async Task<HavenResult> CopyAsync(bool toHaven, string localPath, string remotePath, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "scp",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            foreach (var sshOption in new[] { "BatchMode=yes", "ConnectTimeout=5" })
+            {
+                startInfo.ArgumentList.Add("-o");
+                startInfo.ArgumentList.Add(sshOption);
+            }
+
+            if (ReadSetting(PortSettingKey) is { } portText && int.TryParse(portText, out var port) && port > 0)
+            {
+                startInfo.ArgumentList.Add("-P");
+                startInfo.ArgumentList.Add(port.ToString());
+            }
+
+            var remoteArgument = Target + ":" + remotePath;
+            startInfo.ArgumentList.Add("--");
+            startInfo.ArgumentList.Add(toHaven ? localPath : remoteArgument);
+            startInfo.ArgumentList.Add(toHaven ? remoteArgument : localPath);
+
+            var stopwatch = Stopwatch.StartNew();
+            using var scpProcess = new Process { StartInfo = startInfo };
+            try
+            {
+                scpProcess.Start();
+            }
+            catch (System.ComponentModel.Win32Exception exception)
+            {
+                return new HavenResult(null, false, false, 0, "scp isn't installed on this computer: " + exception.Message);
+            }
+
+            scpProcess.StandardInput.Close();
+            var outputTask = scpProcess.StandardOutput.ReadToEndAsync(cancellationToken);
+            var errorTask = scpProcess.StandardError.ReadToEndAsync(cancellationToken);
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(timeout);
+            try
+            {
+                await scpProcess.WaitForExitAsync(timeoutSource.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try
+                {
+                    scpProcess.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Already finished.
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                return new HavenResult(null, true, false, stopwatch.Elapsed.TotalSeconds, "");
+            }
+
+            var outputText = (await outputTask) + (await errorTask);
+            var unreachable = scpProcess.ExitCode != 0 && UnreachableMessages.Any(message => outputText.Contains(message, StringComparison.OrdinalIgnoreCase));
+            return new HavenResult(scpProcess.ExitCode, false, unreachable, stopwatch.Elapsed.TotalSeconds, Shorten(outputText));
         }
 
         /// <summary>
@@ -418,6 +491,179 @@ namespace Rhodes.Core.Tools
             builder.AppendLine(result.TimedOut ? $"Stopped after {timeoutSeconds} s without finishing." : $"Exit code {result.ExitCode} after {result.Seconds:0.0} s.");
             builder.Append(result.Output.Trim().Length == 0 ? "(no output)" : result.Output.TrimEnd());
             return builder.ToString();
+        }
+    }
+
+    /// <summary>
+    /// Copies one file between her workspace and haven, byte for byte, so she can read and edit a haven file with read_file
+    /// and edit_file instead of rebuilding it from haven_run_command output, which is shortened in the middle. Shapto approves
+    /// each copy, and both sides' sha256 are compared afterwards.
+    /// </summary>
+    public sealed class HavenCopyFileTool : ICoreTool, IApprovalRequired
+    {
+        private const string FromHaven = "from_haven";
+        private const string ToHaven = "to_haven";
+        private const int TimeoutSeconds = 120;
+        private const long MaximumFileBytes = 20L * 1024 * 1024;
+
+        private readonly HavenConnection havenConnection;
+        private readonly WorkspaceFolder workspaceFolder;
+
+        public HavenCopyFileTool(HavenConnection havenConnection, WorkspaceFolder workspaceFolder)
+        {
+            this.havenConnection = havenConnection;
+            this.workspaceFolder = workspaceFolder;
+        }
+
+        public string Name => "haven_copy_file";
+
+        public string Description =>
+            "Copy one file between haven and your workspace, byte for byte. from_haven puts haven_path into workspace_path, so you can " +
+            "read_file and edit_file it; to_haven puts a workspace file onto haven. Use this whenever you need a whole haven file or want to " +
+            "change one. Never rebuild a file by copying text out of haven_run_command output: long output is cut in the middle. " +
+            "To change a haven file you can't write to: copy it here, edit it, run a diff in your workspace, copy it back to " +
+            "~/closure-staging/ on haven, and give Shapto the one sudo command that puts it in place. Shapto approves each copy.";
+
+        public JsonObject ParametersSchema => new()
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject
+            {
+                ["direction"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray(FromHaven, ToHaven) },
+                ["haven_path"] = new JsonObject { ["type"] = "string", ["description"] = "The file on haven: a full path, or relative to Shapto's home (\"~/closure-staging/contextualize.py\")." },
+                ["workspace_path"] = new JsonObject { ["type"] = "string", ["description"] = "The file in your workspace, e.g. \"styletune/contextualize.py\". Folders are created as needed." },
+            },
+            ["required"] = new JsonArray("direction", "haven_path", "workspace_path"),
+        };
+
+        public ApprovalRequest? DescribeApproval(JsonElement arguments)
+        {
+            try
+            {
+                var (toHaven, havenPath, localPath) = ReadArguments(arguments);
+                var shownLocalPath = "workspace/" + workspaceFolder.ToRelative(localPath);
+                if (toHaven)
+                {
+                    var havenFolder = havenPath.Contains('/') ? havenPath[..havenPath.LastIndexOf('/')] : "~";
+                    return new ApprovalRequest(ApprovalCategories.Write, "Copy a file to haven", $"{shownLocalPath} → {havenConnection.Target}:{havenPath}\nA file already there is replaced.", "haven-upload: " + havenFolder, $"copies into {havenFolder} on haven");
+                }
+
+                return new ApprovalRequest(ApprovalCategories.Write, "Copy a file from haven", $"{havenConnection.Target}:{havenPath} → {shownLocalPath}", "haven-download", "copies from haven into the workspace");
+            }
+            catch (ToolArgumentException)
+            {
+                return null;
+            }
+        }
+
+        public async Task<string> ExecuteAsync(JsonElement arguments, CancellationToken cancellationToken)
+        {
+            var (toHaven, havenPath, localPath) = ReadArguments(arguments);
+            var shownLocalPath = workspaceFolder.ToRelative(localPath);
+            var timeout = TimeSpan.FromSeconds(TimeoutSeconds);
+            if (Directory.Exists(localPath))
+            {
+                throw new ToolArgumentException("workspace_path is a folder. Give a file name inside it.");
+            }
+
+            if (toHaven)
+            {
+                if (!File.Exists(localPath))
+                {
+                    throw new ToolArgumentException($"There's no {shownLocalPath} in your workspace.");
+                }
+
+                if (new FileInfo(localPath).Length > MaximumFileBytes)
+                {
+                    throw new ToolArgumentException("That file is over 20 MB. Copy smaller files.");
+                }
+
+                var havenFolder = havenPath.Contains('/') ? havenPath[..havenPath.LastIndexOf('/')] : "";
+                if (havenFolder.Length > 0)
+                {
+                    var folderResult = await havenConnection.RunAsync("mkdir -p -- " + ShellQuote(havenFolder), timeout, cancellationToken);
+                    if (folderResult.Unreachable)
+                    {
+                        return havenConnection.DescribeUnreachable(folderResult);
+                    }
+                }
+            }
+            else
+            {
+                var sizeResult = await havenConnection.RunAsync("stat -c %s -- " + ShellQuote(havenPath), timeout, cancellationToken);
+                if (sizeResult.Unreachable)
+                {
+                    return havenConnection.DescribeUnreachable(sizeResult);
+                }
+
+                if (sizeResult.ExitCode != 0 || !long.TryParse(sizeResult.Output.Trim(), out var fileBytes))
+                {
+                    return $"Error: can't read {havenPath} on haven: {sizeResult.Output.Trim()}";
+                }
+
+                if (fileBytes > MaximumFileBytes)
+                {
+                    return $"Error: {havenPath} is {fileBytes / 1024 / 1024} MB. Only files up to 20 MB are copied; read parts of it with haven_run_command instead.";
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+            }
+
+            var copyResult = await havenConnection.CopyAsync(toHaven, localPath, havenPath, timeout, cancellationToken);
+            if (copyResult.Unreachable)
+            {
+                return havenConnection.DescribeUnreachable(copyResult);
+            }
+
+            if (copyResult.TimedOut || copyResult.ExitCode != 0)
+            {
+                return $"Error: the copy failed{(copyResult.TimedOut ? $" (stopped after {TimeoutSeconds} s)" : "")}: {copyResult.Output.Trim()}";
+            }
+
+            var hashResult = await havenConnection.RunAsync("sha256sum -- " + ShellQuote(havenPath), timeout, cancellationToken);
+            var havenHash = hashResult.ExitCode == 0 ? hashResult.Output.Trim().Split(' ')[0] : "";
+            var localHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(localPath, cancellationToken))).ToLowerInvariant();
+            var sizeText = $"{new FileInfo(localPath).Length:N0} bytes";
+            if (havenHash != localHash)
+            {
+                return $"Warning: copied, but the two copies don't match (haven sha256 {(havenHash.Length > 0 ? havenHash : "unreadable")}, workspace {localHash}). Don't rely on it; copy again.";
+            }
+
+            if (toHaven)
+            {
+                return $"Copied workspace/{shownLocalPath} to haven:{havenPath} ({sizeText}, sha256 matches).";
+            }
+
+            return $"Copied haven:{havenPath} to workspace/{shownLocalPath} ({sizeText}, sha256 matches). Read it with read_file and change it with edit_file.";
+        }
+
+        private (bool ToHaven, string HavenPath, string LocalPath) ReadArguments(JsonElement arguments)
+        {
+            var direction = ToolArguments.GetRequiredString(arguments, "direction").Trim().ToLowerInvariant();
+            if (direction != FromHaven && direction != ToHaven)
+            {
+                throw new ToolArgumentException("direction must be from_haven or to_haven.");
+            }
+
+            var havenPath = ToolArguments.GetRequiredString(arguments, "haven_path").Trim();
+            if (havenPath.Contains('\n') || havenPath.EndsWith('/'))
+            {
+                throw new ToolArgumentException("haven_path must be one file, like \"/opt/styletune/app/contextualize.py\".");
+            }
+
+            // Relative paths start in Shapto's home folder for both ssh and scp, so "~/" is simply dropped.
+            if (havenPath.StartsWith("~/", StringComparison.Ordinal))
+            {
+                havenPath = havenPath[2..];
+            }
+
+            var localPath = workspaceFolder.Resolve(ToolArguments.GetRequiredString(arguments, "workspace_path"));
+            return (direction == ToHaven, havenPath, localPath);
+        }
+
+        private static string ShellQuote(string text)
+        {
+            return "'" + text.Replace("'", "'\\''") + "'";
         }
     }
 }

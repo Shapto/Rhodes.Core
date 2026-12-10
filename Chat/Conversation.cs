@@ -38,6 +38,15 @@ public sealed class Conversation
     /// </summary>
     public bool AutoApprove { get; set; }
 
+    public const string TalkToA = "a";
+    public const string TalkToB = "b";
+
+    /// <summary>
+    /// Who this chat talks to: "a" is Closure (on the laptop, or on haven while A's engine is off), "b" is Closure B on haven,
+    /// with his own character. Read at the start of each turn.
+    /// </summary>
+    public string TalkTo { get; set; } = TalkToA;
+
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.Now;
 
     public List<JsonObject> Messages { get; } = [];
@@ -69,11 +78,13 @@ public sealed class Conversation
     public int LastMemoryCharacters { get; set; }
 }
 
-public sealed record ChatRequest(string Message, string? Client, string? Thinking, string? ConversationId, IReadOnlyList<string>? AttachmentIds, bool? Regenerate, string? Review = null, bool? AutoApprove = null);
+public sealed record ChatRequest(string Message, string? Client, string? Thinking, string? ConversationId, IReadOnlyList<string>? AttachmentIds, bool? Regenerate, string? Review = null, bool? AutoApprove = null, string? TalkTo = null);
 
 public sealed record ReviewChoice(string Mode);
 
 public sealed record AutoApproveChoice(bool Enabled);
+
+public sealed record TalkToChoice(string TalkTo);
 
 /// <summary>
 /// What Shapto's last message said and which files it had, after the turn was removed to run it again,
