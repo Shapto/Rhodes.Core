@@ -238,7 +238,9 @@ builder.Services.AddSingleton(serviceProvider => new ChatLoop(
     serviceProvider.GetRequiredService<ModelManager>(),
     serviceProvider.GetRequiredService<ReviewDefaults>(),
     serviceProvider.GetRequiredService<ILogger<ChatLoop>>(),
-    serviceProvider.GetRequiredService<Rhodes.Core.Agents.JobStore>()));
+    serviceProvider.GetRequiredService<Rhodes.Core.Agents.JobStore>(),
+    serviceProvider.GetRequiredService<Rhodes.Core.Engines.HelperEngine>(),
+    serviceProvider.GetRequiredService<Rhodes.Core.Engines.EngineManager>()));
 
 builder.Services.AddSingleton<ChatTitler>();
 builder.Services.AddSingleton<RunningTurns>();
@@ -682,6 +684,21 @@ app.MapPost("/chats/{conversationId}/auto-approve", (string conversationId, Auto
     conversationStore.SaveAutoApprove(conversation);
     app.Logger.LogInformation("Chat {ConversationId}: auto-approve {State}", conversation.Id, conversation.AutoApprove ? "on" : "off");
     return Results.Ok(new { enabled = conversation.AutoApprove });
+});
+
+// The TALK TO switch in the chat bar: Closure (A) or Closure B on haven. Applies from the next message on.
+app.MapPost("/chats/{conversationId}/talk-to", (string conversationId, TalkToChoice talkToChoice, ConversationManager conversationManager, ConversationStore conversationStore) =>
+{
+    var conversation = conversationManager.Get(conversationId);
+    if (conversation is null)
+    {
+        return Results.NotFound("That chat doesn't exist.");
+    }
+
+    conversation.TalkTo = talkToChoice.TalkTo == Conversation.TalkToB ? Conversation.TalkToB : Conversation.TalkToA;
+    conversationStore.SaveTalkTo(conversation);
+    app.Logger.LogInformation("Chat {ConversationId}: talks to {TalkTo}", conversation.Id, conversation.TalkTo == Conversation.TalkToB ? "Closure B" : "Closure");
+    return Results.Ok(new { talkTo = conversation.TalkTo });
 });
 
 app.MapPost("/chats/{conversationId}/stop", (string conversationId, RunningTurns runningTurns) =>
@@ -1171,6 +1188,13 @@ static void ApplyRequestedReviewMode(Conversation conversation, ChatRequest chat
     {
         conversation.AutoApprove = requestedAutoApprove;
         conversationStore.SaveAutoApprove(conversation);
+    }
+
+    // TALK TO picked before a new chat existed is saved with its first message too.
+    if (chatRequest.TalkTo is Conversation.TalkToA or Conversation.TalkToB && chatRequest.TalkTo != conversation.TalkTo)
+    {
+        conversation.TalkTo = chatRequest.TalkTo;
+        conversationStore.SaveTalkTo(conversation);
     }
 }
 

@@ -83,6 +83,11 @@
                                 <button type="button" class="approve-option" role="radio" aria-checked="true" data-value="ask" title="Ask before each write, command or fetch (your always-allow rules still apply).">ASK</button>
                                 <button type="button" class="approve-option auto" role="radio" aria-checked="false" data-value="auto" title="Fully autonomous: everything runs without asking, like Claude Code's auto mode. Applies from the next card on.">AUTO</button>
                             </div>
+                            <div class="think-row" role="radiogroup" aria-label="Talk to" title="Who answers in this chat. Saved for this chat.">
+                                <span class="row-label">TALK TO</span>
+                                <button type="button" class="talk-option" role="radio" aria-checked="true" data-value="a" title="Closure. She answers from the laptop, or from haven while the laptop's engine is off.">A</button>
+                                <button type="button" class="talk-option" role="radio" aria-checked="false" data-value="b" title="Closure B on haven, in his own character (Data/closure-b.md). Needs haven's engine to be up.">B</button>
+                            </div>
                         </div>
                         <span class="shortcut-hint">↑ edit last · Esc stop</span>
                         <div class="context-row" title="How much of Closure's context this chat uses. Compaction starts at the tick (70%).">

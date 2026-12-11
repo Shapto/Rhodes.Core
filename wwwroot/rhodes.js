@@ -39,6 +39,8 @@ let reviewPickedForNewChat = false;
 // The chat's AUTO-APPROVE toggle. New chats start with it off; picked before the chat exists, it's saved with the first message.
 let autoApproveSetting = false;
 let autoApprovePickedForNewChat = false;
+let talkToSetting = 'a';
+let talkToPickedForNewChat = false;
 let activeTurnController = null;
 // The chat the running turn belongs to (known once the core sends its id), and whether Stop was pressed before that.
 let activeTurnConversationId = null;
@@ -281,19 +283,29 @@ function createUserMessage(parentElement, messageText, attachments, sentAt, isSu
     return { messageElement, bodyElement, attachmentRow };
 }
 
+// Who wrote a reply: "b" is Closure B on haven, "a-haven" is Closure answering from haven while the laptop's engine is off.
+function showSpeaker(closureMessage, answeredBy) {
+    if (answeredBy === 'b') {
+        closureMessage.nameElement.textContent = 'CLOSURE B';
+        closureMessage.avatarElement.textContent = 'B';
+    } else if (answeredBy === 'a-haven') {
+        closureMessage.nameElement.textContent = 'CLOSURE · ON HAVEN';
+    }
+}
+
 function createClosureMessage(parentElement, isSummarized) {
     const messageElement = addElement(parentElement, 'div', 'message from-closure' + (isSummarized ? ' summarized' : ''));
-    addElement(messageElement, 'div', 'avatar closure cut-small label', 'C');
+    const avatarElement = addElement(messageElement, 'div', 'avatar closure cut-small label', 'C');
     const bodyElement = addElement(messageElement, 'div', 'message-body');
     const nameLine = addElement(bodyElement, 'div');
-    addElement(nameLine, 'span', 'name closure label', 'CLOSURE');
+    const nameElement = addElement(nameLine, 'span', 'name closure label', 'CLOSURE');
     const sentTimeElement = addElement(nameLine, 'span', 'sent-time mono');
     const metaLine = addElement(nameLine, 'span', 'meta-line mono');
     const workedDetails = addElement(bodyElement, 'details', 'worked');
     const workedSummary = addElement(workedDetails, 'summary', null, 'THINKING');
     const thinkingText = addElement(workedDetails, 'div', 'thinking-text');
     workedDetails.hidden = true;
-    return { messageElement, bodyElement, sentTimeElement, metaLine, workedDetails, workedSummary, thinkingText, toolCount: 0, thinkingLevelText: '' };
+    return { messageElement, bodyElement, sentTimeElement, metaLine, workedDetails, workedSummary, thinkingText, avatarElement, nameElement, toolCount: 0, thinkingLevelText: '' };
 }
 
 function showSentTime(sentTimeElement, sentAt) {
@@ -723,6 +735,8 @@ function startNewChat() {
     showReviewSetting(reviewDefault);
     autoApprovePickedForNewChat = false;
     showAutoApproveSetting(false);
+    talkToPickedForNewChat = false;
+    showTalkToSetting('a');
     messagesElement.replaceChildren();
     showTitle(null);
     showContext(null, null, null);
@@ -793,6 +807,7 @@ function buildConversationView(conversationView) {
                 const isAnswered = conversationView.messages.slice(messagePosition + 1).some(laterMessage => laterMessage.role === 'user');
                 addQuestionCard(closureMessage, displayMessage.questions, isAnswered);
             }
+            if (displayMessage.answeredBy) showSpeaker(closureMessage, displayMessage.answeredBy);
             if (displayMessage.sentAt) showSentTime(closureMessage.sentTimeElement, displayMessage.sentAt);
             if (displayMessage.statistics) {
                 closureMessage.metaLine.textContent = describeStatistics(displayMessage.statistics, '');
@@ -819,6 +834,8 @@ async function loadConversation(conversationId) {
     showReviewSetting(conversationView.reviewMode);
     autoApprovePickedForNewChat = false;
     showAutoApproveSetting(Boolean(conversationView.autoApprove));
+    talkToPickedForNewChat = false;
+    showTalkToSetting(conversationView.talkTo === 'b' ? 'b' : 'a');
     showTitle(conversationView.title);
     showContext(conversationView.contextTokens, conversationView.contextLimit, conversationView.contextSplit);
     showReplyStatistics(lastStatistics);
@@ -1086,6 +1103,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                     // The chat exists now and saved the picked mode with it; later picks go straight to the chat.
                     reviewPickedForNewChat = false;
                     autoApprovePickedForNewChat = false;
+                    talkToPickedForNewChat = false;
                 }
                 if (stopRequestedEarly && activeTurnController === turnController) {
                     stopRequestedEarly = false;
@@ -1096,6 +1114,9 @@ async function sendMessage(messageText, attachmentsToSend, options) {
             case 'thinkingLevel':
                 closureMessage.thinkingLevelText = chatEvent.text;
                 closureMessage.metaLine.textContent = 'thinking ' + chatEvent.text;
+                break;
+            case 'speaker':
+                showSpeaker(closureMessage, chatEvent.text);
                 break;
             case 'memories':
                 for (const memoryLine of parseMemoryList(chatEvent.text)) {
@@ -1240,6 +1261,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 thinking: thinkingSetting,
                 review: currentConversationId || !reviewPickedForNewChat ? null : reviewSetting,
                 autoApprove: currentConversationId || !autoApprovePickedForNewChat ? null : autoApproveSetting,
+                talkTo: currentConversationId || !talkToPickedForNewChat ? null : talkToSetting,
                 conversationId: currentConversationId,
                 attachmentIds: regenerate ? [] : attachmentIds,
                 regenerate: Boolean(regenerate),
@@ -1439,6 +1461,33 @@ document.querySelectorAll('.approve-option').forEach(optionButton => {
         } catch (error) {
             showAutoApproveSetting(previousSetting);
             await showNotice('APPROVE', error.message);
+        }
+    });
+});
+
+function showTalkToSetting(value) {
+    talkToSetting = value;
+    document.querySelectorAll('.talk-option').forEach(optionButton => optionButton.setAttribute('aria-checked', String(optionButton.dataset.value === talkToSetting)));
+}
+
+document.querySelectorAll('.talk-option').forEach(optionButton => {
+    optionButton.addEventListener('click', async () => {
+        const previousSetting = talkToSetting;
+        showTalkToSetting(optionButton.dataset.value);
+        if (!currentConversationId) {
+            talkToPickedForNewChat = true;
+            return;
+        }
+        try {
+            const response = await fetch('/chats/' + currentConversationId + '/talk-to', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ talkTo: talkToSetting }),
+            });
+            if (!response.ok) throw new Error(await readErrorText(response));
+        } catch (error) {
+            showTalkToSetting(previousSetting);
+            await showNotice('TALK TO', error.message);
         }
     });
 });

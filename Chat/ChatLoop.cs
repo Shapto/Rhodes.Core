@@ -107,9 +107,11 @@ public sealed partial class ChatLoop
         "If something is wrong, reply with only the corrected full answer, written to Shapto as your answer, without mentioning this check.";
 
 
-    public ChatLoop(LmStudioClient lmStudioClient, MemoryRanker memoryRanker, ConversationStore conversationStore, UploadStore uploadStore, DocumentStore documentStore, HeartbeatStore heartbeatStore, ApprovalService approvalService, IEnumerable<ICoreTool> tools, string personaPath, int maximumThinkingCharacters, ModelManager modelManager, ReviewDefaults reviewDefaults, ILogger<ChatLoop> logger, Agents.JobStore? jobStore = null)
+    public ChatLoop(LmStudioClient lmStudioClient, MemoryRanker memoryRanker, ConversationStore conversationStore, UploadStore uploadStore, DocumentStore documentStore, HeartbeatStore heartbeatStore, ApprovalService approvalService, IEnumerable<ICoreTool> tools, string personaPath, int maximumThinkingCharacters, ModelManager modelManager, ReviewDefaults reviewDefaults, ILogger<ChatLoop> logger, Agents.JobStore? jobStore = null, Engines.HelperEngine? helperEngine = null, Engines.EngineManager? engineManager = null)
     {
         this.jobStore = jobStore;
+        this.helperEngine = helperEngine;
+        this.engineManager = engineManager;
         this.modelManager = modelManager;
         this.reviewDefaults = reviewDefaults;
         this.heartbeatStore = heartbeatStore;
@@ -122,6 +124,7 @@ public sealed partial class ChatLoop
         this.personaPath = personaPath;
         this.logger = logger;
         toolDefinitions = BuildToolDefinitions(this.tools);
+        havenToolDefinitions = BuildToolDefinitions(this.tools.Where(coreTool => !HavenUnavailableToolNames.Contains(coreTool.Name)));
         littleHandyTool = this.tools.OfType<LittleHandyTool>().FirstOrDefault();
         this.maximumThinkingCharacters = maximumThinkingCharacters;
         this.conversationStore = conversationStore;
@@ -134,6 +137,32 @@ public sealed partial class ChatLoop
     private readonly ReviewDefaults reviewDefaults;
 
     private readonly Agents.JobStore? jobStore;
+
+    // Closure B's engine on haven, and the laptop's: a chat runs on haven when it talks to B, or when A's engine is off.
+    private readonly Engines.HelperEngine? helperEngine;
+    private readonly Engines.EngineManager? engineManager;
+    private readonly JsonArray havenToolDefinitions;
+
+    /// <summary>
+    /// Tools a chat running on haven doesn't get. haven has one slot and the chat holds it, so anything that would hand work
+    /// to Closure B there (Little Handy, a helper, a team job) would wait on itself. Talking to B directly also leaves out
+    /// memory and journal writes: those stay Closure A's.
+    /// </summary>
+    private static readonly HashSet<string> HavenUnavailableToolNames = ["little_handy", "ask_helper", "start_team_job", "write_notes"];
+    private static readonly HashSet<string> ClosureBUnavailableToolNames = ["save_memory", "update_memory", "forget_memory", "write_journal"];
+
+    private const string ClosureBDirectChatNote = """
+
+        # Right now
+        This isn't a job. Shapto is talking to you directly in a Rhodes chat, so answer him yourself, in your own voice, the way
+        you'd write a report: specific, with evidence. Closure (A) isn't part of this chat. You still don't write memories or the
+        journal; if something is worth remembering, say so and Shapto or Closure will decide.
+        """;
+
+    /// <summary>
+    /// Where one turn runs: Endpoint null is the laptop. HoldsHavenLock is true when the turn took haven's one slot.
+    /// </summary>
+    private sealed record TurnEngine(Engines.EngineEndpoint? Endpoint, bool IsClosureB, bool HoldsHavenLock);
 
     private const int MaximumDeliveredReportCharacters = 6000;
 
@@ -205,6 +234,7 @@ public sealed partial class ChatLoop
         await conversation.TurnLock.WaitAsync(cancellationToken);
         var messageCountBeforeTurn = conversation.Messages.Count;
         var partialTurn = new PartialTurn();
+        var holdsHavenLock = false;
         ToolContext.CurrentConversationId = conversation.Id;
         ToolContext.EmitEvent = onEvent;
         // The chat's AUTO-APPROVE toggle covers everything this turn starts (Little Handy included).
@@ -283,6 +313,24 @@ public sealed partial class ChatLoop
             var currentTurnStartIndex = conversation.Messages.Count - 1;
 
             var systemPrompt = await SystemPrompt.LoadAsync(personaPath, cancellationToken);
+            var turnEngine = await ChooseTurnEngineAsync(conversation, onEvent, cancellationToken);
+            holdsHavenLock = turnEngine.HoldsHavenLock;
+            var turnEndpoint = turnEngine.Endpoint;
+            var answeredBy = turnEngine.IsClosureB ? "b" : turnEndpoint is not null ? "a-haven" : null;
+            if (answeredBy is not null)
+            {
+                await EmitAsync(onEvent, new ChatEvent("speaker", answeredBy));
+            }
+            if (turnEngine.IsClosureB)
+            {
+                var (_, closureBPrompt) = await Agents.ClosureBPersona.LoadAsync(cancellationToken);
+                systemPrompt = closureBPrompt.TrimEnd() + "\n" + ClosureBDirectChatNote;
+            }
+
+            // haven's context is smaller and it can't see images, so a turn there is measured and built for haven.
+            var turnContextTokens = turnEndpoint?.ContextTokens ?? contextTokens;
+            var turnImageResolver = turnEndpoint is null ? ImageResolver : null;
+            var turnToolDefinitions = turnEngine.IsClosureB ? BuildToolDefinitions(tools.Where(coreTool => !HavenUnavailableToolNames.Contains(coreTool.Name) && !ClosureBUnavailableToolNames.Contains(coreTool.Name))) : turnEndpoint is null ? toolDefinitions : havenToolDefinitions;
             var toolSteps = new List<ToolStep>();
             var reasoningParts = new List<string>();
             partialTurn.EarlierReasoning = reasoningParts;
@@ -320,21 +368,21 @@ public sealed partial class ChatLoop
 
             for (var stepNumber = 0; stepNumber <= GetToolStepLimit(thinkingLevel); stepNumber++)
             {
-                var requestMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, ImageResolver);
+                var requestMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, turnImageResolver);
 
                 // The request about to go out, in tokens: its size in characters at the previous call's tokens-per-character.
                 var estimatedRequestTokens = EstimateRequestTokens(conversation, previousRequestCharacters, previousPromptTokens);
                 var collapsedBeforeAttempt = conversation.ToolResultsCollapsedBefore;
-                if (estimatedRequestTokens > contextTokens * InTurnCollapseFraction)
+                if (estimatedRequestTokens > turnContextTokens * InTurnCollapseFraction)
                 {
                     // Reads a later read or write made out of date go first: they're dropped with no loss at all.
                     var supersededIndexes = MarkSupersededReads(conversation);
                     var collapsedAny = CollapseOlderToolResults(conversation);
                     if (supersededIndexes.Count > 0 || collapsedAny)
                     {
-                        var collapsedMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, ImageResolver);
+                        var collapsedMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, turnImageResolver);
                         var collapsedEstimate = EstimateRequestTokens(conversation, previousRequestCharacters, previousPromptTokens);
-                        if (estimatedRequestTokens - collapsedEstimate >= contextTokens * InTurnMinimumSavedFraction)
+                        if (estimatedRequestTokens - collapsedEstimate >= turnContextTokens * InTurnMinimumSavedFraction)
                         {
                             logger.LogInformation("Chat {ConversationId}: collapsed older tool results mid-turn ({SupersededCount} superseded reads), about {EstimatedTokens} -> {CollapsedEstimate} tokens", conversation.Id, supersededIndexes.Count, (int)estimatedRequestTokens, (int)collapsedEstimate);
                             requestMessages = collapsedMessages;
@@ -353,15 +401,15 @@ public sealed partial class ChatLoop
                                 conversation.Messages[supersededIndex].Remove("rhodes_superseded");
                             }
 
-                            requestMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, ImageResolver);
+                            requestMessages = BuildRequestMessages(systemPrompt, conversation, currentTurnStartIndex, turnImageResolver);
                         }
                     }
                 }
 
-                var contextNearlyFull = estimatedRequestTokens > contextTokens * ToolRunContextLimit;
-                if (estimatedRequestTokens > contextTokens * FirstStepContextLimit)
+                var contextNearlyFull = estimatedRequestTokens > turnContextTokens * ToolRunContextLimit;
+                if (estimatedRequestTokens > turnContextTokens * FirstStepContextLimit)
                 {
-                    throw new InvalidOperationException($"This chat is too full to continue (about {estimatedRequestTokens / 1000:0}K of {contextTokens / 1000}K tokens) and compaction couldn't shrink it enough. Start a new chat; search_chats can still find this one.");
+                    throw new InvalidOperationException(turnEndpoint is not null ? $"This chat is too long for Closure B's context on haven (about {estimatedRequestTokens / 1000:0}K of {turnContextTokens / 1000}K tokens). Start a new chat, or switch it back to A once A's engine is up." : $"This chat is too full to continue (about {estimatedRequestTokens / 1000:0}K of {turnContextTokens / 1000}K tokens) and compaction couldn't shrink it enough. Start a new chat; search_chats can still find this one.");
                 }
 
                 var offerTools = stepNumber < GetToolStepLimit(thinkingLevel) && !contextNearlyFull && !toolsWithdrawnForRepeats;
@@ -407,7 +455,7 @@ public sealed partial class ChatLoop
                 {
                 responseMessage = await lmStudioClient.StreamCompletionAsync(
                     requestMessages,
-                    offerTools ? (JsonArray)toolDefinitions.DeepClone() : null,
+                    offerTools ? (JsonArray)turnToolDefinitions.DeepClone() : null,
                     stepThinkingLevel,
                     async (deltaKind, deltaText) =>
                     {
@@ -465,7 +513,8 @@ public sealed partial class ChatLoop
 
                         return true;
                     },
-                    cancellationToken);
+                    cancellationToken,
+                    endpoint: turnEndpoint);
                 }
                 catch (InvalidOperationException exception) when (IsContextOverflow(exception) && !overflowRecoveryUsed && !partialTurn.HasOutput)
                 {
@@ -602,7 +651,7 @@ public sealed partial class ChatLoop
                             toolsWithdrawnForRepeats = repeatedCallCount >= MaximumRepeatedCalls;
                         }
 
-                        var toolStep = isNewCall ? await RunToolCallAsync(toolCall!, cancellationToken) : BuildRepeatedCallStep(toolCall!, repeatedCallCount);
+                        var toolStep = !isNewCall ? BuildRepeatedCallStep(toolCall!, repeatedCallCount) : turnEndpoint is not null && IsUnavailableOnHaven(toolCall!, turnEngine.IsClosureB) is { } unavailableStep ? unavailableStep : await RunToolCallAsync(toolCall!, cancellationToken);
                         if (toolStep.ToolName == "write_file" && toolStep.Result.StartsWith("Replaced", StringComparison.Ordinal))
                         {
                             // Rewriting a whole existing file costs thousands of tokens of context each time; she did it four times in one task.
@@ -701,6 +750,11 @@ public sealed partial class ChatLoop
                 // The mode is read here, not at the start, so switching it during a turn applies to that turn.
                 var reviewMode = conversation.ReviewMode ?? reviewDefaults.Mode;
                 var reviewDecision = ReviewDecider.Decide(reviewMode, toolSteps, JoinParts(textBeforeTools.ToString(), JoinParts(announcedAction, answer)));
+                if (turnEndpoint is not null)
+                {
+                    // The review passes run on haven too, and this turn already holds its one slot.
+                    reviewDecision = new ReviewDecision(false, "the turn runs on haven");
+                }
                 if (reviewMode == ReviewModes.Auto)
                 {
                     logger.LogInformation("Chat {ConversationId}: review {Decision} ({Reason})", conversation.Id, reviewDecision.Review ? "runs" : "skipped", reviewDecision.Reason);
@@ -776,6 +830,12 @@ public sealed partial class ChatLoop
                     ["rhodes_sent_at"] = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
                     ["rhodes_statistics"] = JsonSerializer.SerializeToNode(statistics, JsonSerializerOptions.Web),
                 };
+                if (answeredBy is not null)
+                {
+                    // Who wrote it, for the page's name line: Closure B, or Closure answering from haven.
+                    finalMessage["rhodes_answered_by"] = answeredBy;
+                }
+
                 if (questions is not null)
                 {
                     // The page draws the card from rhodes_questions; the plain-text version in content is for the model.
@@ -810,6 +870,12 @@ public sealed partial class ChatLoop
         }
         finally
         {
+            if (holdsHavenLock && helperEngine is not null)
+            {
+                helperEngine.SetBusy(true, null);
+                helperEngine.HavenLock.Release();
+            }
+
             conversation.TurnLock.Release();
         }
     }
@@ -1426,6 +1492,73 @@ public sealed partial class ChatLoop
         var remaining = MaximumRepeatedCalls - repeatedCallCount;
         var warning = remaining > 0 ? $" That's {repeatedCallCount} repeat(s) this message; after {remaining} more your tools are switched off for it." : " That was the last one: your tools are off for the rest of this message, so answer with what you have.";
         return new ToolStep(toolName, argumentsText, "You already made this exact call in this turn and nothing has changed since; its result is above. Don't repeat it: use that result, change your approach (a different query, file, range or tool), or answer Shapto." + warning);
+    }
+
+    /// <summary>
+    /// Picks where this turn runs. A chat set to B always runs on haven, with B's character. A chat set to A runs on the laptop,
+    /// unless A's engine is off (Shapto needs the laptop for something else) and haven's is up: then Closure answers from haven.
+    /// A turn on haven takes its one slot for the whole turn, waiting for background work there to finish first.
+    /// </summary>
+    private async Task<TurnEngine> ChooseTurnEngineAsync(Conversation conversation, Func<ChatEvent, Task>? onEvent, CancellationToken cancellationToken)
+    {
+        var talksToB = conversation.TalkTo == Conversation.TalkToB;
+        if (helperEngine is null || ToolContext.IsTestRun)
+        {
+            return talksToB ? throw new InvalidOperationException("Closure B isn't available in this run.") : new TurnEngine(null, false, false);
+        }
+
+        var laptopEngineUp = engineManager is null || engineManager.State == Engines.EngineStates.Running;
+        if (!talksToB && laptopEngineUp)
+        {
+            return new TurnEngine(null, false, false);
+        }
+
+        var havenEndpoint = await helperEngine.GetIfAvailableAsync(cancellationToken);
+        if (havenEndpoint is null)
+        {
+            if (talksToB)
+            {
+                var havenStatus = helperEngine.Status;
+                throw new InvalidOperationException($"Closure B's engine on haven isn't answering ({havenStatus.State}{(havenStatus.Detail is { Length: > 0 } detail ? ": " + detail : "")}). Start the qwen4 container on haven, or switch this chat to A.");
+            }
+
+            // Both engines are down: the laptop request fails with its usual message.
+            return new TurnEngine(null, false, false);
+        }
+
+        if (helperEngine.HavenLock.CurrentCount == 0)
+        {
+            await EmitAsync(onEvent, new ChatEvent("status", $"haven is busy ({helperEngine.Status.BusyWith ?? "background work"}) · waiting for it…"));
+        }
+
+        await helperEngine.HavenLock.WaitAsync(cancellationToken);
+        helperEngine.SetBusy(true, talksToB ? "a chat with Shapto" : "Closure's chat (A's engine is off)");
+        if (!talksToB)
+        {
+            logger.LogInformation("Chat {ConversationId}: A's engine is {State}; answering on haven", conversation.Id, engineManager?.State);
+            await EmitAsync(onEvent, new ChatEvent("status", "A's engine is off · answering on haven…"));
+        }
+
+        return new TurnEngine(havenEndpoint, talksToB, true);
+    }
+
+    /// <summary>
+    /// A tool this haven turn doesn't offer, called anyway: an error step instead of running it. Null when the tool is fine.
+    /// </summary>
+    private static ToolStep? IsUnavailableOnHaven(JsonNode toolCall, bool isClosureB)
+    {
+        var (toolName, argumentsText) = ReadToolCall(toolCall);
+        if (HavenUnavailableToolNames.Contains(toolName))
+        {
+            return new ToolStep(toolName, argumentsText, $"Error: {toolName} isn't available in this chat. It runs on haven, and this reply is already using haven's only slot. Do the work yourself with your other tools.");
+        }
+
+        if (isClosureB && ClosureBUnavailableToolNames.Contains(toolName))
+        {
+            return new ToolStep(toolName, argumentsText, $"Error: {toolName} isn't yours to use: memories and the journal are Closure A's. Say in your answer what's worth remembering instead.");
+        }
+
+        return null;
     }
 
     private async Task<ToolStep> RunToolCallAsync(JsonNode toolCall, CancellationToken cancellationToken)
