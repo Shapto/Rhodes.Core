@@ -936,7 +936,13 @@ public sealed partial class ChatLoop
     /// <summary>
     /// How much of her thinking a stopped reply passes on to the next turn (the end of it, which is where she'd got to).
     /// </summary>
-    private const int StoppedThinkingCharacters = 6000;
+    private const int StoppedThinkingCharacters = 1500;
+
+    /// <summary>
+    /// Added to Shapto's message when it follows a reply he stopped. Without it she treats her unfinished thinking as the plan
+    /// and carries on with it, when he usually stopped her to redirect, correct or add something.
+    /// </summary>
+    private const string InterruptedReplyNote = "\n\n[Rhodes: Shapto stopped your last reply to send this. Answer this message first. It may change or cancel what you were doing, so don't resume your earlier plan unless this message asks you to or clearly still fits it.]";
     private const string StoppedThinkingHeading = "\nWhere my thinking had got to when he stopped me:\n";
     private const string StoppedAnswerHeading = "\nWhat I'd written to him so far:\n";
 
@@ -989,7 +995,7 @@ public sealed partial class ChatLoop
 
         var (thinking, answer) = partialTurn.Read();
         var thinkingTail = thinking.Length > StoppedThinkingCharacters ? "…" + thinking[^StoppedThinkingCharacters..] : thinking;
-        var modelText = new StringBuilder("[Shapto stopped this reply partway through; I hadn't finished.]");
+        var modelText = new StringBuilder("[Shapto stopped this reply partway through to say something.]");
         if (thinkingTail.Length > 0)
         {
             modelText.Append(StoppedThinkingHeading).Append(thinkingTail);
@@ -1859,6 +1865,11 @@ public sealed partial class ChatLoop
             }
         }
 
+        var turnFollowsStoppedReply = latestReplyIndex >= 0
+            && conversation.Messages[latestReplyIndex]["rhodes_stopped"] is JsonValue latestStoppedValue
+            && latestStoppedValue.TryGetValue<bool>(out var latestWasStopped)
+            && latestWasStopped;
+
         for (var index = conversation.SummaryCoversThrough; index < conversation.Messages.Count; index++)
         {
             memoryCharacters += GetInteger(conversation.Messages[index]["rhodes_memory_characters"]) ?? 0;
@@ -1894,7 +1905,7 @@ public sealed partial class ChatLoop
                 // A stopped reply's thinking goes back as thinking, not inside its text: seeing raw thinking as an earlier
                 // reply of hers, she'd carry on thinking in plain text in the next turn instead of in her reasoning.
                 var thinkingLimit = index == latestReplyIndex ? StoppedThinkingCharacters : MaximumReplayedReasoningCharacters;
-                requestMessage["reasoning_content"] = reasoningText.Length <= thinkingLimit ? reasoningText : "[…earlier thinking cut] " + reasoningText[^thinkingLimit..];
+                requestMessage["reasoning_content"] = reasoningText.Length <= thinkingLimit ? reasoningText : "…" + reasoningText[^thinkingLimit..];
                 requestMessage["content"] = RemoveStoppedThinking(GetString(requestMessage["content"]) ?? "");
             }
             else if (sendsReasoning && !string.IsNullOrEmpty(reasoningText))
@@ -1941,6 +1952,12 @@ public sealed partial class ChatLoop
                 }
 
                 continue;
+            }
+
+            if (turnFollowsStoppedReply && index == currentTurnStartIndex && GetString(requestMessage["role"]) == "user")
+            {
+                requestMessage["content"] = (GetString(requestMessage["content"]) ?? "") + InterruptedReplyNote;
+                totalCharacters += InterruptedReplyNote.Length;
             }
 
             if (resolveImageDataUrl is not null && imageIds.Count > 0)
