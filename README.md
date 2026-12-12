@@ -1,115 +1,147 @@
-﻿# Rhodes.Core
+# Rhodes.Core
 
-Rhodes.Core is the runtime engine behind Closure, a local-first AI assistant that runs inside the RhodesIsland workspace. It is a .NET 9 ASP.NET Core app that connects to a local model endpoint, manages conversations, stores memory and documents, coordinates file/workspace actions, and enforces approval gates before any risky operation is allowed.
+Rhodes.Core is the runtime behind Closure, a local-first AI assistant that lives in the RhodesIsland workspace. It is a .NET 9 ASP.NET Core app that runs and talks to a local model server (llama.cpp, RustingStrata or PolyStrata), manages chats, memory, documents and a knowledge library, lets Closure work in a sandboxed workspace, and puts an approval gate in front of anything risky.
 
-This project is not a standalone toy app: it is designed to operate as the core runtime for a larger local AI workspace, with sibling folders such as `Data`, `Models`, `llama`, and the workspace helper scripts at the root of the RhodesIsland installation.
+It isn't a standalone app. It's the core of a larger local setup: the RhodesIsland folder around it holds `Data`, `Models`, `Knowledge`, the model servers and the Linux shell scripts that set up and start everything. A second agent, Closure B, runs on haven (the home server) when its engine is up.
 
 ## What it does
 
-Rhodes.Core gives Closure the following capabilities:
+- Chat with a local model through an OpenAI-compatible API, with streaming, thinking levels, compaction and automatic titles.
+- Run the model server itself: pick the engine (llama.cpp, RustingStrata, PolyStrata), start and stop it, switch models, reserve the GPU for something else.
+- Keep long-term memory in SQLite: inject relevant memories, extract new facts in the background, propose cleanups, and let Closure edit memories (with undo).
+- Search a knowledge library (RimWorld sources, repos, .NET docs, lore, anything dropped in `Knowledge/`) and stored documents, PDFs and archives included.
+- Work in a workspace: read, write and edit files, run commands, clone repos, decompile .NET DLLs, run Python in a sandbox, and send files back.
+- See: view images and screenshots, and read videos as stills plus an optional transcript.
+- Learn skills: a background review proposes reusable skills from past work, which Shapto verifies and accepts.
+- Wake up on triggers (haven's disks and containers, logs, git pushes, pages, scripts, schedules) instead of a timer.
+- Hand work to Closure B on haven: background jobs, `/goal` loops with a check command, and team jobs where A and B work as equals.
+- Serve as a "custom model" for Rider, Visual Studio and VS Code through `/v1`.
+- Web UI for chat, the home dashboard, Closure B, skills, triggers, files and a scratch chat.
 
-- chat with a local model over an OpenAI-compatible API (LmStudio / llama-server style endpoint)
-- maintain multi-turn conversations with automatic titling, regeneration, pinning, and compaction
-- inject relevant memories into the active context and keep memory stores ranked and reviewed
-- store and search long-lived memory, document text, and prior chats
-- read, summarize, and search web pages and GitHub repositories/files
-- operate safely on a workspace with file read/write/edit/delete, repo cloning, and command execution
-- run Python in a restricted sandbox for exact numeric and data work
-- enforce approval rules for web requests, command execution, file writes, and other risky actions
-- wake the assistant when a trigger fires (haven's disks or containers, a log, a git push, a page, a script, a schedule), set up on the Triggers page
-- expose a web UI for chat, approvals, memory, journal, tests, and dashboard status
-- track model health, memory health, and app activity with persistent status data
+## Chat
 
-## Core features
+- Streaming chat (SSE) with stop, regenerate, pinning, title overrides and uploads (text, documents, images, video).
+- **Thinking levels**: Off, Light, Full and Code, or Auto, which picks a level with cheap checks (no model call). Each level maps to a `reasoning_effort` word for models that support effort levels; Off turns thinking off.
+- **Thinking safety**: a streaming filter splits `<think>` text into the reasoning box (stray closing tags included), and a repetition detector stops thinking that loops word for word.
+- **Reasoning replay** (`Chat:KeepReasoning`): earlier reasoning goes back to the model via `preserve_thinking`. Closure keeps the "why" behind earlier tool calls and llama-server's cache stays warm, at the cost of filling the context sooner.
+- **Compaction**: long chats are summarized before they overflow. The todo list survives compaction word for word.
+- **Review modes**: after an answer, Little Handy can run a code review, a fact check and an answer check. Off, On, or Auto (only when the risk is real).
+- **Auto-approve** (per chat): tools run without approval cards, for overnight work. Jobs and goals started from that chat inherit it.
+- **TALK TO switch**: a chat can talk to Closure (A, laptop) or Closure B (haven).
+- `ask_shapto` shows a question card with preset options and a free-text box instead of guessing.
 
-### Conversation and chat
+## Engines and models
 
-- streaming chat endpoint with SSE-style updates
-- conversation creation, deletion, title overrides, and regeneration
-- message pinning and conversation compaction to avoid context overflow
-- attachment upload support for text or documents
-- per-chat tool use, summarization, and model status validation
+- Engines come from `Data/engines.ini`: **llama.cpp** (llama-server, router mode with `models.ini`), **RustingStrata** (its own models file and calibration) and **PolyStrata** (serves the one model its run script was set up with; model name, sampling and vision live in the engine's section).
+- Only one engine runs on the laptop at a time. A server that was already running (from `Start-Rhodes.sh`) is adopted, not restarted.
+- On llama.cpp, switching models goes through router mode (`--models-preset models.ini`, `--models-max 1`). A switch applies from the next message.
+- **RESERVE / RELEASE** keeps Rhodes off the laptop engine while another program uses it (e.g. a game calling PolyStrata).
+- Choices are saved in `Data/appsettings.Local.json` (`Engine:Current`, `Engine:StrataModel`, `LmStudio:Model`).
+- Closure B's engine is the `[helper]` section of `engines.ini` (url, model, context, enabled), with a cached `/health` check.
 
-### Memory system
+## Memory
 
-- persistent SQLite-backed memory store
-- memory ranking and retrieval by relevance, recency, and frequency
-- automatic extraction of durable facts from chat history
-- memory review proposals and approval workflow
-- memory category and search endpoints for debugging and inspection
+- SQLite memory store (`memory.db`) with ranking by relevance, recency and use. Relevant memories are injected into each turn.
+- **Background memory pass**: once Shapto has been quiet for a few minutes, new messages of recent chats go through the extractor, one chat per check. The chat cache is warmed up again afterwards.
+- **Memory edits**: `update_memory` and `forget_memory` work only on memories `search_memory` showed in the same turn. Every change is logged and has an UNDO button on the chat page.
+- **Cleanup proposals** (memory review on the home page): merge, archive, retype and delete suggestions. Nothing changes until Shapto accepts.
+- Daily backups while Rhodes runs, plus one on every start (`Memory:BackupCopiesToKeep`).
 
-### Document system
+## Knowledge library and documents
 
-- document ingestion, storage, and indexed maps for long files
-- search and read helpers for large documents
-- line mapping for easier navigation and grounding in long content
-- GitHub and web page extraction into searchable document objects
+- `knowledge.db` stays in step with the `Knowledge/` folder: new and changed files are indexed, deleted ones are forgotten. Every text file counts (code, configs, docs, logs, .docx, .html); binaries are skipped.
+- The first subfolder is the collection (`Knowledge/RimWorld/…` → "RimWorld"). Committed NuGet folders only contribute their API docs, once per package.
+- Reindexing runs at start, every minute, and on `POST /knowledge/reindex` (`Fill-Knowledge.sh` calls it). Repo copies in `Knowledge/Repos` are pulled when the core starts.
+- Documents (uploads, web pages, GitHub files) are stored with line maps for long files. PDFs are read with PdfPig, .7z and .rar archives with SharpCompress.
 
-### Workspace and tool orchestration
+## Skills
 
-The app exposes a broad tool set to the model, including:
+- Skills are reusable how-tos with optional `references/`, `templates/` and `scripts/` files. Closure reads them with `skill_view`.
+- **Background skill review**: after a stretch of real work (several tool calls, or a correction), Closure asks herself whether a skill should be written or improved. Proposals wait on the Skills page.
+- **VERIFY** has a fresh model call check a proposal against the chat it came from (claims, risks, scope, overlap). Rhodes checks that the paths it names exist. **FIX FROM CHECK** rewrites the proposal from the findings.
+- A chat starting stops any review, so it never holds up a conversation.
 
-- `search_memory` — find relevant stored memories
-- `save_memory` — persist important facts or lessons
-- `search_chats` and `read_chat` — reference previous conversations
-- `search_document` and `read_document` — inspect stored documents
-- `web_search` and `web_fetch` — search and fetch web pages / GitHub content
-- `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file` — workspace operations
-- `run_command` — execute commands in the workspace
-- `clone_repo` — clone a repository into the workspace
-- `run_python` — sandboxed Python execution for math, data, and exact calculations
-- `little_handy` — delegate a heavier investigation task to a helper agent with a fresh context
-- `ask_shapto` — ask the human for clarification or a decision when needed
+## Workspace and tools
 
-### Safety and approvals
+Tools the model can use (writes, commands and web access go through approvals unless auto-approve is on):
 
-- approval cards for risky actions before execution
-- allow-once and always-allow rules for specific categories
-- approval categories for web, commands, writes, and sensitive actions
-- access gate for the web app with token-based auth and localhost allowance
-- strict rules around tool execution so write/command tools are only allowed from a chat flow
+| Area | Tools |
+| --- | --- |
+| Memory | `search_memory`, `save_memory`, `update_memory`, `forget_memory` |
+| Past chats | `search_chats`, `read_chat` |
+| Knowledge and documents | `search_knowledge`, `read_knowledge`, `search_document`, `read_document` |
+| Web | `web_search`, `web_fetch`, `clone_repo` |
+| Workspace files | `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `create_zip`, `send_files` |
+| Commands and code | `run_command`, `run_python`, `decompile` |
+| Media | `view_image`, `read_video` |
+| haven | `haven_status`, `haven_containers`, `haven_run_command`, `haven_copy_file` |
+| Planning and people | `todo_list`, `ask_shapto` |
+| Skills | `skill_view`, `skill_manage` |
+| Triggers and journal | `manage_triggers`, `leave_card`, `write_journal` |
+| Helpers and jobs | `little_handy`, `dispatch_job`, `check_job`, `list_jobs`, `cancel_job`, `start_goal`, `start_team_job` |
+| Closure B only | `ask_helper`, `write_notes`, `post_to_channel`, `read_channel` |
 
-### Triggers / autonomy
+Safety details:
 
-- triggers instead of a timer: plain-code checks on an interval (and right after the laptop wakes), configured in the web UI
-- built-in kinds (haven metric, haven container, log watch, git remote, http, schedule) plus script triggers from `Data/triggers`, so new checks need no rebuild
-- a fired trigger leaves a card, logs it, or wakes Closure with the finding and its own prompt
-- Closure A and B: with haven's llama.cpp engine up, wakes and Little Handy run there (Closure B), in parallel with chats on the laptop (Closure A); with it down, everything falls back to the laptop, where wakes wait for quiet and stop for chats
-- brief cards and journal entries for what she found
+- **Syntax check after every write/edit**: XML and JSON are parsed in-process; Python, shell and JavaScript go to `python3`, `bash -n` and `node --check` when installed.
+- **Stale-overwrite guard**: `write_file` refuses to replace a file nobody has read, or one that changed since (e.g. edited in Rider).
+- **Folder notes**: an `AGENTS.md` (or `CLAUDE.md`) in a workspace folder or above it is shown the first time a tool touches that folder, so per-project rules (naming schemes, sound setup, build steps) arrive when they matter, without touching the system prompt.
+- `decompile` uses `ilspycmd` (`dotnet tool install --global ilspycmd`). Listing and reading types need no approval; exporting a project does.
+- `view_image` converts images with ffmpeg and can crop to zoom in. `read_video` takes stills with ffprobe/ffmpeg and transcribes when `Media:TranscribeCommand` is set.
+- haven is reached over SSH with the key this computer already has (`Haven:Host`, `Haven:User`, `Haven:Port`, `Haven:DockerCommand`). A haven that's off is reported as off; nothing ever wakes it.
+- `run_python` runs in a sandbox: on Linux, `Data/python/python` is a wrapper from `Setup-Rhodes.sh` that runs Python with no network.
 
-### Closure B: background jobs and /goal
+## Approvals and access
 
-- Closure B is Little Handy grown up: a stateless worker whose whole character is `Data/closure-b.md` (an optional first line `name: …` names him), read fresh for every job, so it's edited like `persona.md` with no rebuild; both can be edited on the CLOSURE B page
-- `little_handy` stays the blocking helper inside Closure A's turn; `dispatch_job` gives B background work and returns at once, and B's report reaches A in her next turn as a "finished jobs" block; `check_job`, `list_jobs` and `cancel_job` follow it
-- each job keeps a notes file (`Data/jobs/{id}.md`), so a job stopped by a chat (on the laptop) or a crash carries on from its notes
-- B may delegate one level deep (`ask_helper`), for context isolation only
-- `/goal` in a chat: A sets it up with `start_goal` (workspace folder, a check command, a round and time budget), Shapto approves it once, and B works in rounds until the check Rhodes runs exits 0; it stops on budget or when it stops making progress
-- team jobs (`start_team_job`): A and B work on one task as equals, in rounds and at the same time (B on haven, A on the laptop while it's quiet), splitting the work through claims in a shared channel (`Data/jobs/{id}-channel.md`), reviewing each other, and finishing when both post done, the goal check passes, the budget runs out or two rounds bring nothing new; code changes go on their own branch, and Rhodes's check (pass/fail or a score) keeps or rolls back each round
-- approvals from work without a chat stream (B's jobs, trigger wakes) wait in `GET /approvals/pending`, which the chat page and ShapBot poll and show with the usual buttons; agents never approve each other
-- B's engine is the `[helper]` section of `Data/engines.ini` (url, model, context, enabled), with a cached `/health` check; haven and the laptop each run one piece of background work at a time
+- Approval cards for writes, commands, web requests and other risky actions, with allow-once and always-allow rules.
+- Work without a chat stream (Closure B's jobs, trigger wakes) asks through `GET /approvals/pending`. The chat page and ShapBot poll it and show the usual buttons. Agents never approve each other.
+- The web app and `/v1` are behind an access token (`Security:AccessToken`, or generated once into `Data/access-token.txt`), with a login page. Localhost can be let through with `Security:AllowLocalhost`.
 
-### Testing and validation
+## Triggers
 
-- behavior test runner for saved prompt scenarios
-- runtime test results and status endpoints
-- testing support for model/tool behavior validation in a controlled workflow
+- The timed heartbeat is gone. Triggers are plain-code checks on an interval (and right after the laptop wakes), set up on the Triggers page.
+- Built-in kinds: haven metric, haven container, log watch, git remote, http and schedule, plus script triggers from `Data/triggers` (`.sh` runs with bash, `.py` with python3), so new checks need no rebuild.
+- A fired trigger leaves a card, logs it, or wakes Closure with the finding and its own prompt.
+- With haven's engine up, wakes and Little Handy run there (Closure B) in parallel with chats on the laptop (Closure A). With it down, everything falls back to the laptop, where wakes wait for quiet and stop for chats.
 
-### Local model integration
+## Closure B: jobs, /goal and team jobs
 
-- OpenAI-compatible client wrapper for local LMs
-- status monitor for endpoint health and availability
-- config based model URL / context token tuning
-- model readiness checks before responding
+- Closure B is Little Handy grown up: a stateless worker whose whole character is `Data/closure-b.md` (optional first line `name: …`), read fresh for every job and editable on the CLOSURE B page without a rebuild.
+- `little_handy` is the blocking helper inside Closure A's turn. `dispatch_job` gives B background work and returns at once; his report reaches A in her next turn as a "finished jobs" block.
+- Each job keeps a notes file (`Data/jobs/{id}.md`), so a job stopped by a chat or a crash carries on from its notes. B may delegate one level deep (`ask_helper`), for context isolation only.
+- `/goal`: A sets it up with `start_goal` (workspace folder, a check command, a round and time budget). Shapto approves it once, and B works in rounds until the check exits 0, the budget runs out, or progress stops.
+- Team jobs (`start_team_job`): A and B work as equals in rounds, splitting the work through claims in a shared channel (`Data/jobs/{id}-channel.md`; a claimed file can't be written by the other). Code changes go on their own branch, and Rhodes's check keeps or rolls back each round.
+- Finished jobs leave a notice on the chat page that stays until dismissed.
 
-### Scratch chat, system panel and files
+## IDE endpoint (`/v1`)
 
-- **Scratch** (`scratch.html`): a throwaway LM Studio–style chat on whichever engine is running, for roleplay or other personas. No memory, no tools, nothing saved on the core; the history lives in the browser tab. Personas (name, system prompt, temperature, thinking) are saved in `Data/scratch-personas.json`.
-- **System panel** (home page): CPU, RAM, VRAM, GPU, disk and battery, plus sleep / restart / shut down buttons (`systemctl`, Linux only).
-- **Files** (`files.html`): browse, preview, upload, download (folders as zip), rename and delete inside a few allowed folder roots. Delete moves things to `.rhodes-trash` inside the same root.
+`GET /v1/models` and `POST /v1/chat/completions` let Rider, Visual Studio and VS Code use Closure as a custom model. The IDE's "API key" is the Rhodes access token.
 
-#### Power buttons and polkit
+- `closure` runs a full Closure turn (persona, memory, knowledge library, tools, Little Handy) in a real Rhodes chat. An IDE chat is matched to its Rhodes chat by its first message, and only the newest message is sent.
+- `closure-direct` passes the request straight to the loaded model, for autocomplete, commit messages and titles.
+- The IDE's own system prompt and tools are ignored. With `Ide:SkipApprovals` (on by default), her tools run without approval cards in IDE turns.
 
-Started from a terminal in the desktop session, `systemctl suspend|reboot|poweroff` is already allowed. When the core runs as a service (outside the session), polkit refuses it; the SYSTEM panel then shows the error. Allow just those three actions for the user the core runs as with `/etc/polkit-1/rules.d/50-rhodes-power.rules`:
+## Web UI
+
+| Page | What it's for |
+| --- | --- |
+| Home (`home.html`) | Status, ENGINE / MODEL / SETTINGS panels, system panel (CPU, RAM, VRAM, GPU, disk, battery, sleep / restart / shut down), memory with cleanup proposals, journal, tests, and a workbench for the core's inspection endpoints |
+| Closure (`chat.html`) | Chats, thinking level, auto-approve, TALK TO, question cards, approval cards from background work, file download cards |
+| Closure B (`agents.html`) | B's persona, jobs, goals and team channels |
+| Skills (`skills.html`) | Skills and proposals: accept, VERIFY, FIX FROM CHECK, REVIEW NOW |
+| Triggers (`triggers.html`) | Triggers, their runs, and script triggers |
+| Files (`files.html`) | Browse, preview, upload, download (folders as zip), rename and delete inside allowed roots |
+| Scratch (`scratch.html`) | A throwaway LM Studio–style chat for roleplay or other personas |
+
+Settings on the home page are saved to `Data/appsettings.Local.json`. Live settings apply at once; the rest show RESTART PENDING. Secrets (the access token, API keys) and the database path stay hand-edited.
+
+### Scratch chat
+
+No memory, no tools, nothing saved on the core: the history lives in the browser tab. Personas (name, system prompt, temperature, thinking) are saved in `Data/scratch-personas.json`.
+
+### Power buttons and polkit
+
+Started from a terminal in the desktop session, `systemctl suspend|reboot|poweroff` is already allowed. When the core runs as a service (outside the session), polkit refuses it and the SYSTEM panel shows the error. Allow just those actions for the user the core runs as with `/etc/polkit-1/rules.d/50-rhodes-power.rules`:
 
 ```js
 polkit.addRule(function (action, subject) {
@@ -127,7 +159,7 @@ polkit.addRule(function (action, subject) {
 });
 ```
 
-#### File roots
+### File roots
 
 By default the Files page shows the RhodesIsland folder, Closure's workspace and the knowledge library (read-only). To choose your own, set `Files:Roots` in `Data/appsettings.Local.json` (this replaces the defaults):
 
@@ -140,52 +172,54 @@ By default the Files page shows the RhodesIsland folder, Closure's workspace and
 }
 ```
 
-Paths from the browser can't leave their root: `../` and links that point outside are refused.
+Paths from the browser can't leave their root: `../` and links pointing outside are refused. Delete moves things to `.rhodes-trash` inside the same root.
 
 ## Project structure
 
-- `Approvals/` — approval requests, rule storage, and decision flow
-- `Chat/` — chat loop, conversation state, titles, compaction, status, and streaming logic
-- `Memory/` — memory store, memory ranking, review, and retrieval logic
-- `Documents/` — document stores, document maps, search/read functionality
-- `Heartbeat/` — the wake runner, activity tracking, journal/brief cards
-- `Triggers/` — trigger store, check kinds, and the service that checks them and hands wakes to Closure A or B
-- `Agents/` — Closure B: his persona file, the shared worker loop, jobs and goals, and A's job tools
-- `Engines/HelperEngine.cs` — Closure B's engine on haven, with a cached health check
-- `Tools/` — tool implementations and tool abstractions
-- `Web/` — web fetching, GitHub page extraction, and web reader code
-- `Workspace/` — workspace folder utilities and file-system operations
-- `Sandbox/` — sandboxed Python execution environment
-- `Security/` — access gate, login, and auth flow
-- `Scratch/` — the scratch chat's endpoints and saved personas
-- `SystemControl/` — the laptop's vitals and the power buttons
-- `Files/` — the Files page: allowed roots, path checks, and file endpoints
-- `Testing/` — behavior test runner and validation tooling
-- `wwwroot/` — static web UI assets (HTML, CSS, JS)
-- `Program.cs` — dependency wiring, route setup, hosted services, and startup
-- `appsettings.json` / `appsettings.Development.json` — runtime configuration
+- `Agents/` — Closure B: persona file, shared worker loop, jobs, goals, team channel, and A's job tools
+- `Approvals/` — approval requests, rules and the pending list
+- `Chat/` — chat loop, conversations, compaction, titles, thinking levels and filters, reasoning replay, review modes, model manager, and the `/v1` endpoints
+- `Documents/` — document store, document maps and text extraction (PDF, archives, Office, HTML)
+- `Engines/` — `engines.ini` catalog, the engine manager, and Closure B's helper engine
+- `Files/` — the Files page: roots, path checks and endpoints
+- `Heartbeat/` — wake runner, activity tracking, journal and brief cards
+- `Knowledge/` — knowledge library database, chunker and indexer
+- `Media/` — video reading (ffprobe/ffmpeg) and optional transcription
+- `Memory/` — memory store, ranking, extraction, background pass, cleanup review and backups
+- `Sandbox/` — sandboxed Python
+- `Scratch/` — scratch chat endpoints and personas
+- `Security/` — access gate and login
+- `Settings/` — home-page settings and the local settings file
+- `Skills/` — skill store, background review and verifier
+- `SystemControl/` — the laptop's vitals and power buttons
+- `Testing/` — behavior test runner
+- `Tools/` — tool implementations (see the table above)
+- `Triggers/` — trigger store, check kinds, and the service that hands wakes to Closure A or B
+- `Web/` — web fetching and GitHub page extraction
+- `Workspace/` — workspace folder, process runner, diffs, syntax check and the read ledger
+- `wwwroot/` — the web UI (HTML, CSS, JS; marked, DOMPurify and highlight.js in `lib/`)
+- `Program.cs` — service wiring, routes, hosted services and startup
 
 ## Stack
 
-- C# / .NET 9
-- ASP.NET Core Minimal APIs
-- SQLite via `Microsoft.Data.Sqlite`
-- JSON-driven tool specs and event payloads
-- OpenAI-compatible local model endpoint (LmStudio / llama-server style)
-- Client-side UI in HTML/CSS/JavaScript
+- C# / .NET 9, ASP.NET Core Minimal APIs
+- SQLite via `Microsoft.Data.Sqlite` (memory, knowledge, documents)
+- PdfPig (PDFs) and SharpCompress (.7z / .rar)
+- llama.cpp, RustingStrata or PolyStrata as the model server, spoken to over an OpenAI-compatible API
+- Plain HTML / CSS / JavaScript UI
 
-## Required environment
-
-Requirements:
+## Requirements
 
 - .NET 9 SDK
-- a local model endpoint compatible with the OpenAI chat completions API
-- optional GitHub token for better rate limits when fetching GitHub content
-- a RhodesIsland workspace layout with a `Data` folder for local storage
+- Linux (Fedora on the laptop). Power buttons, the Python sandbox wrapper and the scripts assume Linux; the core itself builds anywhere .NET 9 does.
+- A model server set up in `Data/engines.ini`
+- Optional: `ffmpeg` / `ffprobe` (images and video), `ilspycmd` (decompiling), `python3`, `node` (syntax checks), an SSH key for haven, a GitHub token for better rate limits
 
 ## Getting started
 
-From this repository, or from a solution root that contains it:
+Inside the full RhodesIsland setup, use the shell scripts at its root: `Setup-Rhodes.sh` once (it also creates the Python sandbox wrapper), then `Start-Rhodes.sh`, which starts the model server and the core. `Fill-Knowledge.sh` fills the knowledge library and asks the core to reindex.
+
+To build and run the core on its own:
 
 ```bash
 dotnet restore
@@ -193,76 +227,27 @@ dotnet build
 dotnet run --project Rhodes.Core.csproj
 ```
 
-Then open the local web app in your browser. The app logs the listening URL and uses the configured model endpoint to serve the chat interface.
-
-If you are running Rhodes.Core inside the full RhodesIsland setup, the workspace root typically contains the following folders and helpers:
-
-- `Backups/`
-- `Core/`
-- `Data/`
-- `llama/`
-- `Models/`
-- `Rhodes.Core/`
-- `Publish-Core.bat`
-- `Rollback-Rhodes.bat`
-- `Setup-Rhodes.bat`
-- `Start-Rhodes.bat`
-
-This project expects to find its configuration and data files in the RhodesIsland `Data` folder, and it is designed to run from that workspace layout without losing local settings across updates.
+The core logs the URL it listens on. Log in with the access token.
 
 ## Configuration
 
-The app reads configuration from:
+Read in this order:
 
 - `appsettings.json`
 - `appsettings.Development.json`
-- `appsettings.Local.json` (optional, loaded from the RhodesIsland `Data` folder when present)
+- `Data/appsettings.Local.json` (optional; where the home page saves its settings, so they survive updates)
+- `Data/engines.ini` and the engine's `models.ini` / models file
 
-Common configuration areas include:
+Common settings: model URL and model (`LmStudio:*`, the section name is historical), engine choice (`Engine:*`), memory database and backups (`Memory:*`), haven (`Haven:*`), IDE behavior (`Ide:SkipApprovals`), reasoning replay (`Chat:KeepReasoning`), file roots (`Files:Roots`), video transcription (`Media:TranscribeCommand`), and the access token.
 
-- LLM base URL and model name
-- workspace path
-- memory database and backup path
-- document storage path
-- GitHub token
-- security token settings
-- model context size and autosave behavior
-
-## Runtime behavior
-
-`Program.cs` wires together the key runtime components:
-
-- chat loop and conversation manager
-- memory ranker, extractor, and reviewer
-- document and upload stores
-- approval service and approval rules
-- model status monitoring
-- web and GitHub readers
-- trigger service, helper engine and wake runner
-- security access gate
-- workspace and tool providers
-
-This makes the app behave like a local AI control plane: the model can reason, plan actions, call tools, request approval, and keep working safely inside the user’s environment while preserving memory and exposing clear status information.
-
-## Why it exists
-
-Rhodes.Core exists to provide a safe, local, workspace-aware assistant runtime. It blends memory, tool use, approval checks, and model orchestration into a single core that can operate as a private local AI helper for coding, research, analysis, and file operations without requiring a cloud-controlled agent.
-
-## Example prompts
-
-- "Summarize this chat and tell me what memory is relevant right now."
-- "Search the workspace for the likely root cause and explain the safest next step."
-- "Fetch and summarize a GitHub repo README and compare it to the local project structure."
-- "Review my last few conversations and suggest any facts worth preserving in memory."
-- "Run a small Python calculation in the sandbox and show the result."
-- "Open a workspace folder, inspect files, and propose the safest next change."
+Files Closure and Shapto edit by hand, all in `Data/`: `persona.md` (Closure A), `closure-b.md` (Closure B), `code-style.md`, `scratch-personas.json`, and scripts in `triggers/`.
 
 ## Operational notes
 
-- The app intentionally gates risky actions behind approvals.
-- The workspace is treated as a sandbox: write and command tools are expected to be used under the user’s explicit approval.
-- Model health is checked before processing a chat or wake-up cycle.
-- Memory compaction and review happen automatically to keep context manageable over time.
+- Risky actions go through approvals unless a chat has auto-approve on or the turn comes from an IDE.
+- Model health is checked before a chat turn or a wake.
+- Memory extraction, skill review and memory cleanup run in the background only while Shapto is quiet, and stop as soon as a chat starts.
+- Nothing in Rhodes wakes haven.
 
 ## License
 
