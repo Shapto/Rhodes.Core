@@ -315,6 +315,11 @@ public sealed partial class ChatLoop
             var systemPrompt = await SystemPrompt.LoadAsync(personaPath, cancellationToken);
             var turnEngine = await ChooseTurnEngineAsync(conversation, onEvent, cancellationToken);
             holdsHavenLock = turnEngine.HoldsHavenLock;
+            if (holdsHavenLock)
+            {
+                // Model requests further down this turn (and tasks it starts) use this slot instead of waiting for it.
+                Engines.HelperEngine.HoldsHavenSlot = true;
+            }
             var turnEndpoint = turnEngine.Endpoint;
             var answeredBy = turnEngine.IsClosureB ? "b" : turnEndpoint is not null ? "a-haven" : null;
             if (answeredBy is not null)
@@ -651,7 +656,7 @@ public sealed partial class ChatLoop
                             toolsWithdrawnForRepeats = repeatedCallCount >= MaximumRepeatedCalls;
                         }
 
-                        var toolStep = !isNewCall ? BuildRepeatedCallStep(toolCall!, repeatedCallCount) : turnEndpoint is not null && IsUnavailableOnHaven(toolCall!, turnEngine.IsClosureB) is { } unavailableStep ? unavailableStep : await RunToolCallAsync(toolCall!, cancellationToken);
+                        var toolStep = !isNewCall ? BuildRepeatedCallStep(toolCall!, repeatedCallCount) : (turnEndpoint is not null || turnEngine.IsClosureB) && IsUnavailableOnHaven(toolCall!, turnEngine.IsClosureB) is { } unavailableStep ? unavailableStep : await RunToolCallAsync(toolCall!, cancellationToken);
                         if (toolStep.ToolName == "write_file" && toolStep.Result.StartsWith("Replaced", StringComparison.Ordinal))
                         {
                             // Rewriting a whole existing file costs thousands of tokens of context each time; she did it four times in one task.
@@ -872,6 +877,7 @@ public sealed partial class ChatLoop
         {
             if (holdsHavenLock && helperEngine is not null)
             {
+                Engines.HelperEngine.HoldsHavenSlot = false;
                 helperEngine.SetBusy(true, null);
                 helperEngine.HavenLock.Release();
             }
@@ -1268,6 +1274,12 @@ public sealed partial class ChatLoop
     /// </summary>
     public async Task WarmUpCacheAsync(Conversation conversation, CancellationToken cancellationToken)
     {
+        if (engineManager is { IsAvailableToRhodes: false })
+        {
+            // Warming is for the laptop's cache; with the laptop away it would only take haven's slot for nothing.
+            return;
+        }
+
         var stopwatch = Stopwatch.StartNew();
         var systemPrompt = await SystemPrompt.LoadAsync(personaPath, cancellationToken);
         var requestMessages = BuildRequestMessages(systemPrompt, conversation, int.MaxValue, ImageResolver);
@@ -1513,7 +1525,7 @@ public sealed partial class ChatLoop
             return talksToB ? throw new InvalidOperationException("Closure B isn't available in this run.") : new TurnEngine(null, false, false);
         }
 
-        var laptopEngineUp = engineManager is null || engineManager.State == Engines.EngineStates.Running;
+        var laptopEngineUp = engineManager is null || engineManager.State == Engines.EngineStates.Running && !engineManager.IsReserved;
         if (!talksToB && laptopEngineUp)
         {
             return new TurnEngine(null, false, false);
@@ -1522,10 +1534,23 @@ public sealed partial class ChatLoop
         var havenEndpoint = await helperEngine.GetIfAvailableAsync(cancellationToken);
         if (havenEndpoint is null)
         {
+            if (talksToB && engineManager?.IsAvailableToRhodes != false)
+            {
+                // haven is down but the laptop is free: B answers from the laptop, still in his own character.
+                logger.LogInformation("Chat {ConversationId}: haven's engine is down; Closure B answers on the laptop", conversation.Id);
+                await EmitAsync(onEvent, new ChatEvent("status", "haven's engine is down · Closure B answers from the laptop…"));
+                return new TurnEngine(null, true, false);
+            }
+
             if (talksToB)
             {
                 var havenStatus = helperEngine.Status;
                 throw new InvalidOperationException($"Closure B's engine on haven isn't answering ({havenStatus.State}{(havenStatus.Detail is { Length: > 0 } detail ? ": " + detail : "")}). Start the qwen4 container on haven, or switch this chat to A.");
+            }
+
+            if (engineManager?.IsReserved == true)
+            {
+                throw new InvalidOperationException("The laptop engine is reserved for other programs and Closure B's engine on haven isn't answering, so nobody can take this message. Start the qwen4 container on haven, or press RELEASE in the ENGINE panel.");
             }
 
             // Both engines are down: the laptop request fails with its usual message.

@@ -67,6 +67,19 @@ public sealed class HelperEngine
     /// </summary>
     public SemaphoreSlim HavenLock { get; } = new(1, 1);
 
+    private static readonly AsyncLocal<bool> holdsHavenSlot = new();
+
+    /// <summary>
+    /// Whether the code running now already holds HavenLock. Whoever takes the lock sets it (and clears it before
+    /// releasing), so a model request made further down the same flow uses the slot it has instead of waiting on itself.
+    /// It flows into awaited calls and tasks started from there, never back out to the caller.
+    /// </summary>
+    public static bool HoldsHavenSlot
+    {
+        get => holdsHavenSlot.Value;
+        set => holdsHavenSlot.Value = value;
+    }
+
     /// <summary>
     /// Held for the whole of one background run on the laptop engine, so a job and a wake never run there together.
     /// </summary>

@@ -186,7 +186,8 @@ builder.Services.AddSingleton(serviceProvider => new Rhodes.Core.Engines.EngineM
     builder.Configuration[Rhodes.Core.Engines.EngineManager.EngineSettingKey],
     builder.Configuration[Rhodes.Core.Engines.EngineManager.StrataModelSettingKey],
     localSettingsFile,
-    serviceProvider.GetRequiredService<ILogger<Rhodes.Core.Engines.EngineManager>>()));
+    serviceProvider.GetRequiredService<ILogger<Rhodes.Core.Engines.EngineManager>>(),
+    bool.TryParse(builder.Configuration[Rhodes.Core.Engines.EngineManager.ReservedSettingKey], out var engineReserved) && engineReserved));
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<Rhodes.Core.Engines.EngineManager>());
 
 builder.Services.AddSingleton(serviceProvider => new ModelManager(
@@ -210,13 +211,15 @@ builder.Services.AddSingleton(serviceProvider => new LmStudioClient(
     serviceProvider.GetRequiredService<ModelManager>(),
     serviceProvider.GetRequiredService<ThinkingEffortSettings>(),
     builder.Configuration["LmStudio:ApiKey"],
-    serviceProvider.GetRequiredService<ILogger<LmStudioClient>>()));
+    serviceProvider.GetRequiredService<ILogger<LmStudioClient>>(),
+    serviceProvider.GetRequiredService<Rhodes.Core.Engines.HelperEngine>()));
 
 builder.Services.AddSingleton(serviceProvider => new ModelStatusMonitor(
     serviceProvider.GetRequiredService<Rhodes.Core.Engines.EngineManager>(),
     serviceProvider.GetRequiredService<LmStudioClient>(),
     serviceProvider.GetRequiredService<ModelManager>(),
-    serviceProvider.GetRequiredService<ILogger<ModelStatusMonitor>>()));
+    serviceProvider.GetRequiredService<ILogger<ModelStatusMonitor>>(),
+    serviceProvider.GetRequiredService<Rhodes.Core.Engines.HelperEngine>()));
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<ModelStatusMonitor>());
 
 var conversationStore = new ConversationStore(Path.Combine(Path.GetDirectoryName(databasePath)!, "rhodes.db"));
@@ -405,6 +408,7 @@ app.MapGet("/engines", (Rhodes.Core.Engines.EngineManager engineManager) =>
         engineManager.LastLogLine,
         engineManager.CalibrationStartedAt,
         engineManager.LastCalibrationResult,
+        Reserved = engineManager.IsReserved,
         CatalogProblem = engineCatalog.Problem,
         engineManager.EnginesFilePath,
         Engines = engineCatalog.Engines.Select(engine => new
@@ -444,6 +448,17 @@ app.MapPost("/engines/start", (Rhodes.Core.Engines.EngineManager engineManager, 
 });
 app.MapPost("/engines/stop", (Rhodes.Core.Engines.EngineManager engineManager) =>
     engineManager.RequestStop() is { } errorText ? Results.BadRequest(errorText) : Results.Ok());
+// RESERVE / RELEASE: keeps Rhodes off the laptop engine while another program (a game on PolyStrata) uses it.
+app.MapPost("/engines/reserve", (Rhodes.Core.Engines.EngineReserveChoice reserveChoice, Rhodes.Core.Engines.EngineManager engineManager, ModelManager modelManager) =>
+{
+    engineManager.SetReserved(reserveChoice.Reserved);
+    if (!reserveChoice.Reserved)
+    {
+        modelManager.ResumeAutoLoad();
+    }
+
+    return Results.Ok(new { reserved = engineManager.IsReserved });
+});
 app.MapPost("/engines/calibrate", (Rhodes.Core.Engines.EngineManager engineManager) =>
     engineManager.RequestCalibration() is { } errorText ? Results.BadRequest(errorText) : Results.Ok());
 app.MapPost("/models/select", (ModelChoice modelChoice, ModelManager modelManager) =>
@@ -502,10 +517,10 @@ app.MapPost("/memory/changes/{changeId:long}/undo", (long changeId, MemoryStore 
 app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, IHostApplicationLifetime applicationLifetime, CancellationToken cancellationToken) =>
 {
     using var chatActivity = activityTracker.BeginChat();
-    var modelStatus = await modelStatusMonitor.GetFreshStatusAsync(cancellationToken);
-    if (modelStatus.State != ModelStates.Online)
+    // Either engine will do: a chat runs on haven when the laptop's engine is down or reserved.
+    if (await modelStatusMonitor.DescribeUnservableAsync(cancellationToken) is { } unservableProblem)
     {
-        return Results.Problem(modelStatus.DescribeProblem(), statusCode: StatusCodes.Status503ServiceUnavailable);
+        return Results.Problem(unservableProblem, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     var conversation = string.IsNullOrEmpty(chatRequest.ConversationId) ? conversationManager.Create() : conversationManager.Get(chatRequest.ConversationId);
@@ -569,10 +584,10 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
             pageIsGone = true;
         }
     }
-    var modelStatus = await modelStatusMonitor.GetFreshStatusAsync(cancellationToken);
-    if (modelStatus.State != ModelStates.Online)
+    // Either engine will do: a chat runs on haven when the laptop's engine is down or reserved.
+    if (await modelStatusMonitor.DescribeUnservableAsync(cancellationToken) is { } unservableProblem)
     {
-        await SendAsync(new { type = "error", text = modelStatus.DescribeProblem() });
+        await SendAsync(new { type = "error", text = unservableProblem });
         return;
     }
     var conversation = string.IsNullOrEmpty(chatRequest.ConversationId) ? conversationManager.Create() : conversationManager.Get(chatRequest.ConversationId);

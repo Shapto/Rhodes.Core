@@ -174,7 +174,7 @@ public sealed partial class SkillVerifier
         }
 
         var modelStatus = modelStatusMonitor.Current;
-        if (modelStatus.State != ModelStates.Online)
+        if (!modelStatusMonitor.CanServeNow)
         {
             return new SkillCheckOutcome(null, modelStatus.DescribeProblem(), StatusCodes.Status409Conflict);
         }

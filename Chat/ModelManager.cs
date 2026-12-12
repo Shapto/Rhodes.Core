@@ -286,6 +286,11 @@ public sealed class ModelManager
     /// </summary>
     public string? Select(string modelId)
     {
+        if (engineManager.IsReserved)
+        {
+            return EngineManager.ReservedMessage;
+        }
+
         if (engineManager.IsStrata)
         {
             // LOAD on the current model starts RustingStrata again; USE on another one restarts it with that model.
@@ -322,6 +327,11 @@ public sealed class ModelManager
     /// </summary>
     public void StartLoad(string modelId)
     {
+        if (engineManager.IsReserved)
+        {
+            return;
+        }
+
         lock (stateLock)
         {
             if (loadTask is { IsCompleted: false })

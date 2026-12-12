@@ -305,6 +305,12 @@ public static class OpenAiEndpoints
     /// </summary>
     private static async Task ForwardToModelAsync(HttpContext httpContext, JsonObject requestBody, ModelManager modelManager, EngineManager engineManager)
     {
+        if (engineManager.IsReserved)
+        {
+            await WriteErrorAsync(httpContext, StatusCodes.Status503ServiceUnavailable, EngineManager.ReservedMessage);
+            return;
+        }
+
         requestBody["model"] = modelManager.RequestModelName;
         using var forwardedRequest = new HttpRequestMessage(HttpMethod.Post, engineManager.BaseUrl + "/chat/completions")
         {

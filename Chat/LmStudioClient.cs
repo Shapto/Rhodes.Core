@@ -120,8 +120,11 @@ public sealed class LmStudioClient
 
     public double? LastTokensPerSecond { get; private set; }
 
-    public LmStudioClient(EngineManager engineManager, ModelManager modelManager, ThinkingEffortSettings thinkingEffortSettings, string? apiKey, ILogger<LmStudioClient> logger)
+    private readonly HelperEngine? helperEngine;
+
+    public LmStudioClient(EngineManager engineManager, ModelManager modelManager, ThinkingEffortSettings thinkingEffortSettings, string? apiKey, ILogger<LmStudioClient> logger, HelperEngine? helperEngine = null)
     {
+        this.helperEngine = helperEngine;
         this.thinkingEffortSettings = thinkingEffortSettings;
         // No base address: the URL follows the active engine (engineManager.BaseUrl) on every request.
         var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) };
@@ -151,6 +154,93 @@ public sealed class LmStudioClient
     /// onDelta can simply see the reply again from the start.
     /// </summary>
     public async Task<JsonObject> StreamCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments = null, EngineEndpoint? endpoint = null, bool restartFromScratchOnCrash = false, Action<string>? onPromptProgress = null)
+    {
+        // Every model request passes here (chats, titles, memories, summaries, reviews, heartbeat, triggers, jobs), so this is
+        // where the core falls back from one engine to the other.
+        if (endpoint is null && !engineManager.IsAvailableToRhodes)
+        {
+            var havenEndpoint = helperEngine is null ? null : await helperEngine.GetIfAvailableAsync(cancellationToken);
+            if (havenEndpoint is not null)
+            {
+                return await SendOnHavenAsync(havenEndpoint, messages, toolDefinitions, thinkingLevel, onDelta, cancellationToken, samplingAdjustments, restartFromScratchOnCrash, onPromptProgress);
+            }
+
+            if (engineManager.IsReserved)
+            {
+                throw new ModelUnavailableException(EngineManager.ReservedMessage + " haven's engine isn't up either.");
+            }
+
+            // Neither is up: the laptop request below fails with its usual message, or waits out a reload that's under way.
+        }
+
+        if (endpoint is null)
+        {
+            return await SendCompletionAsync(messages, toolDefinitions, thinkingLevel, onDelta, cancellationToken, samplingAdjustments, null, restartFromScratchOnCrash, onPromptProgress);
+        }
+
+        // On haven: if it goes away before anything reached the caller, the laptop takes the same request.
+        var deliveredAnything = false;
+        Func<string, string, Task<bool>> watchedOnDelta = (deltaKind, deltaText) =>
+        {
+            deliveredAnything = true;
+            return onDelta(deltaKind, deltaText);
+        };
+        try
+        {
+            return await SendCompletionAsync(messages, toolDefinitions, thinkingLevel, watchedOnDelta, cancellationToken, samplingAdjustments, endpoint, restartFromScratchOnCrash, onPromptProgress);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException && !cancellationToken.IsCancellationRequested && (!deliveredAnything || restartFromScratchOnCrash) && engineManager.IsAvailableToRhodes)
+        {
+            helperEngine?.MarkDown(exception.Message);
+            logger.LogWarning("{Engine} stopped answering ({Message}); sending the request to the laptop instead", endpoint.Name, exception.Message);
+            if (ToolContext.EmitEvent is { } emitEvent)
+            {
+                await EmitSafelyAsync(emitEvent, endpoint.Name + " stopped answering · continuing on the laptop…");
+            }
+
+            return await SendCompletionAsync(messages, toolDefinitions, thinkingLevel, onDelta, cancellationToken, samplingAdjustments, null, restartFromScratchOnCrash, onPromptProgress);
+        }
+    }
+
+    /// <summary>
+    /// A laptop request while the laptop engine is down or reserved, sent to haven instead. haven has one slot, so this waits
+    /// its turn for HavenLock, unless this flow already holds it (a turn running on haven).
+    /// </summary>
+    private async Task<JsonObject> SendOnHavenAsync(EngineEndpoint havenEndpoint, JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments, bool restartFromScratchOnCrash, Action<string>? onPromptProgress)
+    {
+        var takesSlot = !HelperEngine.HoldsHavenSlot;
+        if (takesSlot)
+        {
+            if (helperEngine!.HavenLock.CurrentCount == 0 && ToolContext.EmitEvent is { } emitEvent)
+            {
+                await EmitSafelyAsync(emitEvent, $"the laptop engine isn't available · waiting for haven ({helperEngine.Status.BusyWith ?? "busy"})…");
+            }
+
+            await helperEngine.HavenLock.WaitAsync(cancellationToken);
+            HelperEngine.HoldsHavenSlot = true;
+        }
+
+        try
+        {
+            logger.LogInformation("The laptop engine isn't available ({State}{Reserved}); sending this request to {Engine}", engineManager.State, engineManager.IsReserved ? ", reserved" : "", havenEndpoint.Name);
+            return await SendCompletionAsync(messages, toolDefinitions, thinkingLevel, onDelta, cancellationToken, samplingAdjustments, havenEndpoint, restartFromScratchOnCrash, onPromptProgress);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException)
+        {
+            helperEngine!.MarkDown(exception.Message);
+            throw;
+        }
+        finally
+        {
+            if (takesSlot)
+            {
+                HelperEngine.HoldsHavenSlot = false;
+                helperEngine!.HavenLock.Release();
+            }
+        }
+    }
+
+    private async Task<JsonObject> SendCompletionAsync(JsonArray messages, JsonArray? toolDefinitions, ThinkingLevel thinkingLevel, Func<string, string, Task<bool>> onDelta, CancellationToken cancellationToken, IReadOnlyDictionary<string, double>? samplingAdjustments, EngineEndpoint? endpoint, bool restartFromScratchOnCrash, Action<string>? onPromptProgress)
     {
         var requestBody = new JsonObject
         {

@@ -23,6 +23,7 @@ const restartButton = document.getElementById('restartButton');
 let modelActionRunning = false;
 let engineIsBusy = false;
 let engineIsRunning = false;
+let engineIsReserved = false;
 
 const busyEngineStates = ['starting', 'stopping', 'calibrating'];
 
@@ -42,16 +43,18 @@ function formatElapsed(startedAt) {
 function renderEngines(engineState) {
     engineListElement.textContent = '';
     engineIsBusy = busyEngineStates.includes(engineState.state);
-    engineIsRunning = engineState.state === 'running';
-    engineNoteElement.textContent = engineState.current ? engineState.state.toUpperCase() + ' · ' + engineState.current : '';
+    engineIsRunning = engineState.state === 'running' && !engineState.reserved;
+    engineIsReserved = Boolean(engineState.reserved);
+    const shownState = engineIsReserved ? 'RESERVED' : engineState.state.toUpperCase();
+    engineNoteElement.textContent = engineState.current ? shownState + ' · ' + engineState.current : '';
 
     for (const engine of engineState.engines) {
         const rowElement = addElement(engineListElement, 'div', 'model-row' + (engine.isCurrent ? ' current' : ''));
         const topElement = addElement(rowElement, 'div', 'model-top');
         addElement(topElement, 'span', 'model-name mono', engine.name);
         if (engine.isCurrent) {
-            const statusElement = addElement(topElement, 'span', 'model-status mono', engineState.state.toUpperCase());
-            statusElement.dataset.status = engineState.state;
+            const statusElement = addElement(topElement, 'span', 'model-status mono', shownState);
+            statusElement.dataset.status = engineIsReserved ? 'stopped' : engineState.state;
         }
         addElement(rowElement, 'span', 'model-meta mono', describeEngineMeta(engine));
 
@@ -59,12 +62,24 @@ function renderEngines(engineState) {
         if (!engine.isCurrent) {
             const useButton = addElement(actionsElement, 'button', 'turn-action', 'USE');
             useButton.type = 'button';
-            useButton.disabled = engineIsBusy || modelActionRunning || !engine.canStart;
+            useButton.disabled = engineIsBusy || modelActionRunning || !engine.canStart || engineIsReserved;
             useButton.title = engine.canStart
                 ? 'Run Closure on ' + engine.name + '. The running engine\'s server is stopped first.'
                 : 'Add a command for it in Data/engines.ini first.';
             useButton.addEventListener('click', () => switchEngine(engine.name));
+        } else if (engineIsReserved) {
+            const releaseButton = addElement(actionsElement, 'button', 'turn-action', 'RELEASE');
+            releaseButton.type = 'button';
+            releaseButton.disabled = modelActionRunning;
+            releaseButton.title = 'Give the laptop engine back to Rhodes. It adopts a server that is already running, or starts one.';
+            releaseButton.addEventListener('click', () => runModelAction(() => postJson('/engines/reserve', { reserved: false })));
+            addElement(actionsElement, 'span', 'model-current-mark label', 'ACTIVE');
         } else {
+            const reserveButton = addElement(actionsElement, 'button', 'turn-action', 'RESERVE');
+            reserveButton.type = 'button';
+            reserveButton.disabled = modelActionRunning;
+            reserveButton.title = 'Keep Rhodes off the laptop engine (for a game using PolyStrata). Its server is left running; Closure answers from haven meanwhile.';
+            reserveButton.addEventListener('click', () => runModelAction(() => postJson('/engines/reserve', { reserved: true })));
             if (engineState.state === 'stopped' || engineState.state === 'failed') {
                 const startButton = addElement(actionsElement, 'button', 'turn-action', 'START');
                 startButton.type = 'button';
@@ -96,6 +111,7 @@ function renderEngines(engineState) {
     engineProgressElement.hidden = progressParts.length === 0;
 
     const hintParts = [];
+    if (engineIsReserved) hintParts.push('Reserved for other programs: Rhodes won\'t start, load or send anything to the laptop engine. Chats and background work (titles, memories, summaries) run on haven while its engine is up.');
     if (engineState.state === 'failed' && engineState.lastError) hintParts.push('Failed: ' + engineState.lastError);
     if (engineState.catalogProblem) hintParts.push('engines.ini: ' + engineState.catalogProblem);
     if (engineState.lastCalibrationResult) hintParts.push('Last calibration ' + engineState.lastCalibrationResult + '.');

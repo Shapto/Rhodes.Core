@@ -27,6 +27,12 @@ public sealed class EngineManager : IHostedService
 {
     public const string EngineSettingKey = "Engine:Current";
     public const string StrataModelSettingKey = "Engine:StrataModel";
+    public const string ReservedSettingKey = "Engine:Reserved";
+
+    /// <summary>
+    /// What anything that wanted the laptop engine gets told while it's reserved.
+    /// </summary>
+    public const string ReservedMessage = "The laptop engine is reserved for other programs, so Rhodes won't use it. Press RELEASE in the ENGINE panel on the home page to give it back.";
 
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan StartTimeout = TimeSpan.FromMinutes(20);
@@ -55,14 +61,57 @@ public sealed class EngineManager : IHostedService
     private string? lastCalibrationResult;
     private string? runningStrataModelId;
     private string? servedModelName;
+    private volatile bool reserved;
 
-    public EngineManager(EngineCatalog engineCatalog, string? savedEngineName, string? savedStrataModelId, LocalSettingsFile localSettingsFile, ILogger<EngineManager> logger)
+    public EngineManager(EngineCatalog engineCatalog, string? savedEngineName, string? savedStrataModelId, LocalSettingsFile localSettingsFile, ILogger<EngineManager> logger, bool savedReserved = false)
     {
         this.engineCatalog = engineCatalog;
         this.localSettingsFile = localSettingsFile;
         this.logger = logger;
         currentEngineName = savedEngineName ?? "";
         currentStrataModelId = savedStrataModelId ?? "";
+        reserved = savedReserved;
+    }
+
+    /// <summary>
+    /// Whether the laptop engine is reserved for other programs (a game running PolyStrata, say). While it is, Rhodes
+    /// doesn't start, adopt, load or send anything to it: chats go to Closure on haven, and other model work waits.
+    /// A server that's already running is left alone, since it may be the other program's. Saved as Engine:Reserved.
+    /// </summary>
+    public bool IsReserved => reserved;
+
+    /// <summary>
+    /// Whether Rhodes can send work to the laptop engine right now: it's running and not reserved.
+    /// </summary>
+    public bool IsAvailableToRhodes => !reserved && State == EngineStates.Running;
+
+    /// <summary>
+    /// Reserves the laptop engine for other programs, or gives it back to Rhodes (which then adopts or starts it as at startup).
+    /// </summary>
+    public void SetReserved(bool isReserved)
+    {
+        if (reserved == isReserved)
+        {
+            return;
+        }
+
+        reserved = isReserved;
+        localSettingsFile.Write(ReservedSettingKey, JsonValue.Create(isReserved));
+        logger.LogInformation(isReserved ? "Laptop engine reserved for other programs; Rhodes stops using it" : "Laptop engine released; Rhodes uses it again");
+        if (isReserved)
+        {
+            // Waits for a start or stop that's under way, then marks the engine as not Rhodes's without touching its server.
+            _ = RunOperationAsync(() =>
+            {
+                runningStrataModelId = null;
+                SetState(EngineStates.Stopped, "reserved for other programs");
+                return Task.CompletedTask;
+            });
+        }
+        else
+        {
+            _ = RunOperationAsync(BringUpCurrentEngineAsync);
+        }
     }
 
     public EngineCatalogSnapshot Catalog => engineCatalog.Load();
@@ -192,6 +241,11 @@ public sealed class EngineManager : IHostedService
             return $"[{engineName}] in {EngineCatalog.EnginesFileName} has no command, so Rhodes can't start it.";
         }
 
+        if (reserved)
+        {
+            return ReservedMessage;
+        }
+
         if (IsBusy)
         {
             return $"The engine is busy ({State}). Wait until it's done.";
@@ -224,6 +278,11 @@ public sealed class EngineManager : IHostedService
             return $"{strataModel.ModelPath} doesn't exist. Check model = and models-folder =.";
         }
 
+        if (reserved)
+        {
+            return ReservedMessage;
+        }
+
         if (IsBusy)
         {
             return $"The engine is busy ({State}). Wait until it's done.";
@@ -249,6 +308,11 @@ public sealed class EngineManager : IHostedService
         if (CurrentEngine is not { } engine)
         {
             return $"{EngineCatalog.EnginesFileName} has no engines.";
+        }
+
+        if (reserved)
+        {
+            return ReservedMessage;
         }
 
         if (IsBusy)
@@ -295,6 +359,11 @@ public sealed class EngineManager : IHostedService
         if (CurrentStrataModel is not { } strataModel)
         {
             return "RustingStrata has no models yet. Add one to its models file.";
+        }
+
+        if (reserved)
+        {
+            return ReservedMessage;
         }
 
         if (IsBusy)
@@ -362,6 +431,13 @@ public sealed class EngineManager : IHostedService
 
     private async Task BringUpCurrentEngineAsync()
     {
+        if (reserved)
+        {
+            // Not even adopted: a server answering on the engine's address may be the other program's.
+            SetState(EngineStates.Stopped, "reserved for other programs");
+            return;
+        }
+
         if (CurrentEngine is not { } engine)
         {
             SetState(EngineStates.Failed, "no engines in " + EngineCatalog.EnginesFileName);
@@ -932,3 +1008,5 @@ public sealed class EngineManager : IHostedService
 }
 
 public sealed record EngineChoice(string Engine);
+
+public sealed record EngineReserveChoice(bool Reserved);

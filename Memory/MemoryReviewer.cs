@@ -308,7 +308,7 @@ namespace Rhodes.Core.Memory
         /// </summary>
         private async Task WaitForQuietModelAsync(CancellationToken cancellationToken)
         {
-            while (activityTracker.IsChatRunning || modelStatusMonitor.Current.State != ModelStates.Online)
+            while (activityTracker.IsChatRunning || !modelStatusMonitor.CanServeNow)
             {
                 progress = progress.Split(" · ")[0] + " · waiting for the model";
                 await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);

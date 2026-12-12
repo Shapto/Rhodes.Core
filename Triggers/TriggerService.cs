@@ -349,6 +349,7 @@ public sealed class TriggerService : BackgroundService
                 var havenEndpoint = await helperEngine.GetIfAvailableAsync(CancellationToken.None);
                 var usesHaven = havenEndpoint is not null && await helperEngine.HavenLock.WaitAsync(0);
                 MemoryTidyResult tidyResult;
+                HelperEngine.HoldsHavenSlot = usesHaven;
                 try
                 {
                     engineName = usesHaven ? havenEndpoint!.Name : "laptop";
@@ -359,6 +360,7 @@ public sealed class TriggerService : BackgroundService
                 {
                     if (usesHaven)
                     {
+                        HelperEngine.HoldsHavenSlot = false;
                         helperEngine.HavenLock.Release();
                     }
                 }
@@ -474,12 +476,14 @@ public sealed class TriggerService : BackgroundService
         var havenEndpoint = await helperEngine.GetIfAvailableAsync(stoppingToken);
         if (havenEndpoint is not null && await helperEngine.HavenLock.WaitAsync(0, stoppingToken))
         {
+            HelperEngine.HoldsHavenSlot = true;
             try
             {
                 return await RunWakeOnHavenAsync(wake, havenEndpoint, stoppingToken);
             }
             finally
             {
+                HelperEngine.HoldsHavenSlot = false;
                 helperEngine.HavenLock.Release();
             }
         }

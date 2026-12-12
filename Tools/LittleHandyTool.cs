@@ -251,6 +251,11 @@ namespace Rhodes.Core.Tools
 
             // haven is shared with background jobs: if one is running there, he works on the laptop rather than wait behind it.
             var holdsHaven = await helperEngine.HavenLock.WaitAsync(0, cancellationToken);
+            if (holdsHaven)
+            {
+                HelperEngine.HoldsHavenSlot = true;
+            }
+
             try
             {
                 var helperEndpoint = holdsHaven ? await helperEngine.GetIfAvailableAsync(cancellationToken) : null;
@@ -271,6 +276,7 @@ namespace Rhodes.Core.Tools
             {
                 if (holdsHaven)
                 {
+                    HelperEngine.HoldsHavenSlot = false;
                     helperEngine.SetBusy(true, null);
                     helperEngine.HavenLock.Release();
                 }

@@ -69,7 +69,7 @@ namespace Rhodes.Core.Memory
         private async Task RunOnePassAsync(CancellationToken stoppingToken)
         {
             var isQuiet = DateTimeOffset.Now - activityTracker.LastActivityAt >= quietTime && !activityTracker.IsChatRunning;
-            if (!isQuiet || triggerService.IsLaptopWakeRunning || chatTitlingService.IsRunning || modelStatusMonitor.Current.State != ModelStates.Online)
+            if (!isQuiet || triggerService.IsLaptopWakeRunning || chatTitlingService.IsRunning || !modelStatusMonitor.CanServeNow)
             {
                 return;
             }

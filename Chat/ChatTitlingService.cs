@@ -67,7 +67,7 @@ public sealed class ChatTitlingService : BackgroundService
     private async Task TitleOneChatAsync(CancellationToken stoppingToken)
     {
         var isQuiet = DateTimeOffset.Now - activityTracker.LastActivityAt >= quietTime && !activityTracker.IsChatRunning;
-        if (!isQuiet || triggerService.IsLaptopWakeRunning || modelStatusMonitor.Current.State != ModelStates.Online)
+        if (!isQuiet || triggerService.IsLaptopWakeRunning || !modelStatusMonitor.CanServeNow)
         {
             return;
         }

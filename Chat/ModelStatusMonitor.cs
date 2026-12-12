@@ -45,8 +45,11 @@ public sealed class ModelStatusMonitor : BackgroundService
     // right after a cold start the router lists the model as unloaded because nobody has asked it to load yet.
     private bool routerLoadSeen;
 
-    public ModelStatusMonitor(EngineManager engineManager, LmStudioClient lmStudioClient, ModelManager modelManager, ILogger<ModelStatusMonitor> logger)
+    private readonly HelperEngine? helperEngine;
+
+    public ModelStatusMonitor(EngineManager engineManager, LmStudioClient lmStudioClient, ModelManager modelManager, ILogger<ModelStatusMonitor> logger, HelperEngine? helperEngine = null)
     {
+        this.helperEngine = helperEngine;
         // The address follows the active engine, so each check builds its URL from engineManager.ServerRoot
         // (/health lives at the server root, not under /v1).
         healthClient = new HttpClient
@@ -65,6 +68,32 @@ public sealed class ModelStatusMonitor : BackgroundService
     /// Returns the status, checking again first if the last check didn't find the model online,
     /// so a server that just came back up doesn't have to wait for the next poll.
     /// </summary>
+    /// <summary>
+    /// Whether some engine can take a model request right now: the laptop's model is online, or haven's engine was up at
+    /// its last check. Requests themselves go wherever is up (LmStudioClient), so this is the gate for work that can run anywhere.
+    /// </summary>
+    public bool CanServeNow => currentStatus.State == ModelStates.Online || helperEngine?.Status.State == "online";
+
+    /// <summary>
+    /// Null when the laptop's model is online or haven's engine is up (checking both again first), otherwise the problem
+    /// a message gets.
+    /// </summary>
+    public async Task<string?> DescribeUnservableAsync(CancellationToken cancellationToken)
+    {
+        var laptopStatus = await GetFreshStatusAsync(cancellationToken);
+        if (laptopStatus.State == ModelStates.Online)
+        {
+            return null;
+        }
+
+        if (helperEngine is not null && await helperEngine.GetIfAvailableAsync(cancellationToken) is not null)
+        {
+            return null;
+        }
+
+        return laptopStatus.DescribeProblem() + (helperEngine is null ? "" : " haven's engine isn't up either.");
+    }
+
     public async Task<ModelStatusSnapshot> GetFreshStatusAsync(CancellationToken cancellationToken)
     {
         if (currentStatus.State != ModelStates.Online)
@@ -119,6 +148,11 @@ public sealed class ModelStatusMonitor : BackgroundService
     private (string State, string Detail)? DescribeEngine()
     {
         var engineName = engineManager.CurrentEngine?.Name ?? "engine";
+        if (engineManager.IsReserved)
+        {
+            return (ModelStates.Offline, "the laptop engine is reserved for other programs · Closure answers from haven when its engine is up");
+        }
+
         return engineManager.State switch
         {
             EngineStates.Starting or EngineStates.Stopping => (ModelStates.Loading, engineManager.Detail),

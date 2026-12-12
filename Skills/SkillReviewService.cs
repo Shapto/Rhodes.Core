@@ -156,7 +156,7 @@ public sealed partial class SkillReviewService : BackgroundService
     private async Task RunOneReviewAsync(CancellationToken stoppingToken)
     {
         var isQuiet = runRequested || DateTimeOffset.Now - activityTracker.LastActivityAt >= quietTime;
-        if (!isQuiet || activityTracker.IsChatRunning || triggerService.IsLaptopWakeRunning || chatTitlingService.IsRunning || memoryReviewer.GetStatus().Running || modelStatusMonitor.Current.State != ModelStates.Online)
+        if (!isQuiet || activityTracker.IsChatRunning || triggerService.IsLaptopWakeRunning || chatTitlingService.IsRunning || memoryReviewer.GetStatus().Running || !modelStatusMonitor.CanServeNow)
         {
             return;
         }

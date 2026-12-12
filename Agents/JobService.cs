@@ -182,12 +182,14 @@ public sealed partial class JobService : BackgroundService
         if (havenEndpoint is not null)
         {
             await helperEngine.HavenLock.WaitAsync(stoppingToken);
+            HelperEngine.HoldsHavenSlot = true;
             try
             {
                 return await RunJobAsync(job, havenEndpoint, stoppingToken);
             }
             finally
             {
+                HelperEngine.HoldsHavenSlot = false;
                 helperEngine.HavenLock.Release();
             }
         }
