@@ -7,6 +7,7 @@ using Rhodes.Core.Web;
 using SharpCompress.Archives;
 using SharpCompress.Archives.Rar;
 using SharpCompress.Archives.SevenZip;
+using SharpCompress.Common;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 
@@ -228,6 +229,33 @@ public static class TextExtractor
         if (isSevenZip || lowerName.EndsWith(".rar", StringComparison.Ordinal))
         {
             using IArchive sharpArchive = isSevenZip ? SevenZipArchive.OpenArchive(new MemoryStream(fileBytes)) : RarArchive.OpenArchive(new MemoryStream(fileBytes));
+            if (sharpArchive.IsSolid || sharpArchive.Type == ArchiveType.SevenZip)
+            {
+                // Solid archives (7-Zip's default) are one compressed stream: opening entries one by one decompresses
+                // everything before each entry again, which took 73 s for a 1,300-file .7z. One pass in order takes under a second.
+                using var reader = sharpArchive.ExtractAllEntries();
+                while (reader.MoveToNextEntry())
+                {
+                    if (reader.Entry.IsDirectory)
+                    {
+                        continue;
+                    }
+
+                    var solidEntryPath = reader.Entry.Key ?? "";
+                    if (reader.Entry.Size > MaximumArchiveEntryBytes)
+                    {
+                        // MoveToNextEntry skips an entry that wasn't read.
+                        yield return (solidEntryPath, null);
+                        continue;
+                    }
+
+                    using var solidEntryStream = reader.OpenEntryStream();
+                    yield return (solidEntryPath, ReadAtMost(solidEntryStream, MaximumArchiveEntryBytes));
+                }
+
+                yield break;
+            }
+
             foreach (var entry in sharpArchive.Entries)
             {
                 if (entry.IsDirectory)

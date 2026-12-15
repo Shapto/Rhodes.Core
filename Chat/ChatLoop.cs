@@ -39,6 +39,9 @@ public sealed partial class ChatLoop
     // Each collapse changes the prompt early on, and a hybrid model then re-reads everything after its last checkpoint.
     // So a collapse only happens when it frees at least this share of the context, never one tool result at a time.
     private const double InTurnMinimumSavedFraction = 0.08;
+    // The share of the room left before ToolRunContextLimit that her reads may fill in one step. Early in a chat that's a
+    // whole big file at once; as the chat fills, reads shrink, so one read can never take her tools away.
+    private const double ReadShareOfFreeContext = 0.4;
     private const int AutoInjectCount = 3;
     private const double AutoInjectMinimumSimilarity = 0.5;
     private const int AutoInjectMaximumCharacters = 1500;
@@ -412,6 +415,8 @@ public sealed partial class ChatLoop
                 }
 
                 var contextNearlyFull = estimatedRequestTokens > turnContextTokens * ToolRunContextLimit;
+                var roomBeforeToolsOffTokens = turnContextTokens * ToolRunContextLimit - estimatedRequestTokens;
+                ToolContext.CurrentReadBudget = new ReadBudget((int)(Math.Max(0, roomBeforeToolsOffTokens) * ReadShareOfFreeContext / UploadStore.TokensPerCharacter));
                 if (estimatedRequestTokens > turnContextTokens * FirstStepContextLimit)
                 {
                     throw new InvalidOperationException(turnEndpoint is not null ? $"This chat is too long for Closure B's context on haven (about {estimatedRequestTokens / 1000:0}K of {turnContextTokens / 1000}K tokens). Start a new chat, or switch it back to A once A's engine is up." : $"This chat is too full to continue (about {estimatedRequestTokens / 1000:0}K of {turnContextTokens / 1000}K tokens) and compaction couldn't shrink it enough. Start a new chat; search_chats can still find this one.");
@@ -951,6 +956,23 @@ public sealed partial class ChatLoop
     private const string InterruptedReplyNote = "\n\n[Rhodes: Shapto stopped your last reply to send this. Answer this message first. It may change or cancel what you were doing, so don't resume your earlier plan unless this message asks you to or clearly still fits it.]";
     private const string StoppedThinkingHeading = "\nWhere my thinking had got to when he stopped me:\n";
     private const string StoppedAnswerHeading = "\nWhat I'd written to him so far:\n";
+
+    /// <summary>
+    /// The end of an earlier turn's thinking, cut to at most the given length and started at the first line or sentence
+    /// break, with no marker: any marker written inside her reasoning, she copies into her next thought, and a thought
+    /// that starts mid-sentence makes her start her own mid-sentence too.
+    /// </summary>
+    private static string KeepThinkingEnd(string reasoningText, int maximumCharacters)
+    {
+        if (reasoningText.Length <= maximumCharacters)
+        {
+            return reasoningText;
+        }
+
+        var thinkingEnd = reasoningText[^maximumCharacters..];
+        var breakIndex = thinkingEnd.IndexOfAny(['\n', '.', '!', '?']);
+        return breakIndex >= 0 && breakIndex < thinkingEnd.Length - 1 ? thinkingEnd[(breakIndex + 1)..].TrimStart() : thinkingEnd;
+    }
 
     /// <summary>
     /// A stopped reply's text without its "where my thinking had got to" part, for when that thinking is sent as reasoning.
@@ -1930,12 +1952,12 @@ public sealed partial class ChatLoop
                 // A stopped reply's thinking goes back as thinking, not inside its text: seeing raw thinking as an earlier
                 // reply of hers, she'd carry on thinking in plain text in the next turn instead of in her reasoning.
                 var thinkingLimit = index == latestReplyIndex ? StoppedThinkingCharacters : MaximumReplayedReasoningCharacters;
-                requestMessage["reasoning_content"] = reasoningText.Length <= thinkingLimit ? reasoningText : "…" + reasoningText[^thinkingLimit..];
+                requestMessage["reasoning_content"] = KeepThinkingEnd(reasoningText, thinkingLimit);
                 requestMessage["content"] = RemoveStoppedThinking(GetString(requestMessage["content"]) ?? "");
             }
             else if (sendsReasoning && !string.IsNullOrEmpty(reasoningText))
             {
-                requestMessage["reasoning_content"] = isCurrentTurn || reasoningText.Length <= MaximumReplayedReasoningCharacters ? reasoningText : "[…earlier thinking cut] " + reasoningText[^MaximumReplayedReasoningCharacters..];
+                requestMessage["reasoning_content"] = isCurrentTurn ? reasoningText : KeepThinkingEnd(reasoningText, MaximumReplayedReasoningCharacters);
             }
 
             if (index < conversation.ToolResultsCollapsedBefore && GetString(requestMessage["role"]) == "tool")

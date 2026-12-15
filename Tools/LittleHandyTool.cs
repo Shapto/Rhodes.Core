@@ -242,6 +242,8 @@ namespace Rhodes.Core.Tools
             var emitEvent = ToolContext.EmitEvent;
             // What he looks up doesn't count as read by her: she only sees his summary, not the memories.
             ToolContext.ReadMemoryIds = null;
+            // He has his own context, so her read budget doesn't apply to him: his reads keep their fixed size.
+            ToolContext.CurrentReadBudget = null;
             var readTools = serviceProvider.GetServices<ICoreTool>()
                 .Where(coreTool => HandyToolNames.Contains(coreTool.Name))
                 .ToList();

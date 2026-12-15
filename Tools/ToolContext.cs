@@ -16,6 +16,18 @@
 
         private static readonly AsyncLocal<HashSet<string>?> viewedSkillNames = new();
 
+        private static readonly AsyncLocal<ReadBudget?> currentReadBudget = new();
+
+        /// <summary>
+        /// How much file text her reads may still add in this step of her chat turn, worked out from the free context.
+        /// Null outside her own chat turn (heartbeat, workbench, Little Handy, jobs), where reads keep their fixed size.
+        /// </summary>
+        public static ReadBudget? CurrentReadBudget
+        {
+            get => currentReadBudget.Value;
+            set => currentReadBudget.Value = value;
+        }
+
         /// <summary>
         /// Skills skill_view showed her in this turn. skill_manage only changes a skill she has read this turn, so an update is
         /// built on its current text, not on a copy further up the chat. Null outside her own chat turn.
@@ -59,6 +71,30 @@
         {
             get => emitEvent.Value;
             set => emitEvent.Value = value;
+        }
+    }
+}
+namespace Rhodes.Core.Tools
+{
+    /// <summary>
+    /// The characters of file text her reads may still add in one step of her turn. Shared by every read in the step,
+    /// so two big reads at once can't each take the whole share of the free context.
+    /// </summary>
+    public sealed class ReadBudget
+    {
+        public ReadBudget(int remainingCharacters)
+        {
+            RemainingCharacters = Math.Max(0, remainingCharacters);
+        }
+
+        public int RemainingCharacters { get; private set; }
+
+        /// <summary>
+        /// Takes what a read showed off the budget.
+        /// </summary>
+        public void Spend(int characters)
+        {
+            RemainingCharacters = Math.Max(0, RemainingCharacters - characters);
         }
     }
 }
