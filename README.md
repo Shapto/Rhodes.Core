@@ -74,6 +74,7 @@ Tools the model can use (writes, commands and web access go through approvals un
 | Workspace files | `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `create_zip`, `send_files` |
 | Commands and code | `run_command`, `run_python`, `decompile` |
 | Media | `view_image`, `read_video` |
+| Artifacts | `create_artifact`, `edit_artifact`, `read_artifact` |
 | haven | `haven_status`, `haven_containers`, `haven_run_command`, `haven_copy_file` |
 | Planning and people | `todo_list`, `ask_shapto` |
 | Skills | `skill_view`, `skill_manage` |
@@ -90,6 +91,7 @@ Safety details:
 - `view_image` converts images with ffmpeg and can crop to zoom in. `read_video` takes stills with ffprobe/ffmpeg and transcribes when `Media:TranscribeCommand` is set.
 - haven is reached over SSH with the key this computer already has (`Haven:Host`, `Haven:User`, `Haven:Port`, `Haven:DockerCommand`). A haven that's off is reported as off; nothing ever wakes it.
 - `run_python` runs in a sandbox: on Linux, `Data/python/python` is a wrapper from `Setup-Rhodes.sh` that runs Python with no network.
+- **Artifacts** are self-contained HTML pages or SVG pictures she makes for Shapto, kept with every version in `Data/artifacts/{id}/`. They open from a card in the chat (preview, code, version picker, open in a tab, download). Pages always run sandboxed (an iframe `sandbox` plus a CSP `sandbox` header, never same-origin), and the access gate refuses requests marked `Origin: null` or `Sec-Fetch-Site: cross-site` (except plain page loads), so an artifact can't call Rhodes even from localhost. HTML files opened from the Files page get the same CSP sandbox.
 
 ## Approvals and access
 

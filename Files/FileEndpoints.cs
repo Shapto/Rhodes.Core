@@ -29,7 +29,11 @@ public static class FileEndpoints
         app.MapGet("/files/roots", (FileRoots fileRoots) => fileRoots.All.Select(root => new { root.Name, root.ReadOnly, Exists = Directory.Exists(root.Path) }));
         app.MapGet("/files/list", (string root, string? path, FileRoots fileRoots) => Guard(() => List(fileRoots, root, path)));
         app.MapGet("/files/preview", (string root, string path, long? end, FileRoots fileRoots) => Guard(() => Preview(fileRoots, root, path, end)));
-        app.MapGet("/files/raw", (string root, string path, bool? download, FileRoots fileRoots) => Guard(() => Raw(fileRoots, root, path, download == true)));
+        app.MapGet("/files/raw", (string root, string path, bool? download, FileRoots fileRoots, HttpContext httpContext) => Guard(() =>
+        {
+            SandboxIfPage(httpContext, path);
+            return Raw(fileRoots, root, path, download == true);
+        }));
         app.MapGet("/files/zip", (string root, string? path, FileRoots fileRoots) => Guard(() => Zip(fileRoots, root, path)));
         app.MapPost("/files/folder", (FileChangeRequest changeRequest, FileRoots fileRoots) => Guard(() => CreateFolder(fileRoots, changeRequest)));
         app.MapPost("/files/rename", (FileChangeRequest changeRequest, FileRoots fileRoots) => Guard(() => Rename(fileRoots, changeRequest)));
@@ -123,6 +127,18 @@ public static class FileEndpoints
         // SVG shown inline could run scripts on this page's origin, so it only ever downloads.
         var forceDownload = asDownload || contentType == "image/svg+xml";
         return Results.File(filePath, contentType, forceDownload ? Path.GetFileName(filePath) : null, enableRangeProcessing: true);
+    }
+
+    /// <summary>
+    /// An HTML page opened from the Files page runs sandboxed like an artifact, so its scripts can't act as Shapto on Rhodes.
+    /// </summary>
+    private static void SandboxIfPage(HttpContext httpContext, string filePath)
+    {
+        var extension = Path.GetExtension(filePath);
+        if (extension.Equals(".html", StringComparison.OrdinalIgnoreCase) || extension.Equals(".htm", StringComparison.OrdinalIgnoreCase) || extension.Equals(".xhtml", StringComparison.OrdinalIgnoreCase))
+        {
+            httpContext.Response.Headers.ContentSecurityPolicy = Rhodes.Core.Artifacts.ArtifactEndpoints.SandboxPolicy;
+        }
     }
 
     /// <summary>

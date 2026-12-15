@@ -1440,6 +1440,67 @@ textarea {
     tab-size: 4;
 }
 
+/* ---------- artifacts: card in her reply, viewer with a sandboxed frame ---------- */
+
+.artifact-card {
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.file-viewer.artifact-viewer {
+    width: min(1400px, 100%);
+    height: 100%;
+}
+
+.artifact-version {
+    min-height: 26px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    background: var(--ground);
+    color: var(--text-body);
+    font-size: 11px;
+}
+
+.turn-action.artifact-mode.active {
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+a.turn-action.artifact-link {
+    display: inline-flex;
+    align-items: center;
+    text-decoration: none;
+}
+
+.artifact-frame {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    border: 0;
+    background: #fff;
+}
+
+.artifact-code {
+    flex: 1;
+    min-height: 0;
+}
+
+    .artifact-frame[hidden],
+    .artifact-code[hidden] {
+        display: none;
+    }
+
+@media (max-width: 760px) {
+    .artifact-viewer .file-viewer-header {
+        flex-wrap: wrap;
+    }
+
+    .artifact-viewer .file-viewer-name {
+        flex-basis: 100%;
+    }
+}
+
 @media (max-width: 760px) {
     .file-viewer-backdrop {
         padding: 0;

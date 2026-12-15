@@ -335,9 +335,11 @@ function updateWorkedSummary(closureMessage) {
 }
 
 // Tool results mark what isn't text: [[rhodes-images:id,id]] for stills she was shown (read_video),
-// [[rhodes-file:id|name|bytes]] for a file she sent (send_files).
+// [[rhodes-file:id|name|bytes]] for a file she sent (send_files),
+// [[rhodes-artifact:id|version|title]] for an artifact she made or changed (create_artifact, edit_artifact).
 const toolImagesPattern = /\[\[rhodes-images:([a-f0-9,]+)\]\]/g;
 const toolFilePattern = /\[\[rhodes-file:([a-f0-9]{12})\|([^|\]]+)\|(\d+)\]\]/g;
+const toolArtifactPattern = /\[\[rhodes-artifact:([a-f0-9]{12})\|(\d+)\|([^|\]]+)\]\]/g;
 
 function parseToolImages(resultText) {
     return [...String(resultText || '').matchAll(toolImagesPattern)].flatMap(match => match[1].split(',').filter(Boolean));
@@ -347,8 +349,12 @@ function parseSentFiles(resultText) {
     return [...String(resultText || '').matchAll(toolFilePattern)].map(match => ({ id: match[1], fileName: match[2], bytes: Number(match[3]) }));
 }
 
+function parseArtifacts(resultText) {
+    return [...String(resultText || '').matchAll(toolArtifactPattern)].map(match => ({ id: match[1], version: Number(match[2]), title: match[3] }));
+}
+
 function stripToolMarkers(resultText) {
-    return String(resultText || '').replace(toolImagesPattern, '').replace(toolFilePattern, '').trim();
+    return String(resultText || '').replace(toolImagesPattern, '').replace(toolFilePattern, '').replace(toolArtifactPattern, '').trim();
 }
 
 function formatBytes(bytes) {
@@ -379,6 +385,127 @@ function addSentFileCard(closureMessage, sentFile, beforeElement) {
     addElement(cardElement, 'span', 'sent-file-name', sentFile.fileName);
     addElement(cardElement, 'span', 'sent-file-size mono', formatBytes(sentFile.bytes) + ' · DOWNLOAD');
     return cardElement;
+}
+
+// An artifact she made or changed: a card in her reply that opens that version in the artifact viewer.
+function addArtifactCard(closureMessage, artifact, beforeElement) {
+    const cardElement = beforeElement ? createElementBefore(beforeElement, 'button', 'sent-file artifact-card') : addElement(closureMessage.bodyElement, 'button', 'sent-file artifact-card');
+    cardElement.type = 'button';
+    cardElement.title = 'Open ' + artifact.title;
+    addElement(cardElement, 'span', 'sent-file-icon label', 'ARTIFACT');
+    addElement(cardElement, 'span', 'sent-file-name', artifact.title);
+    addElement(cardElement, 'span', 'sent-file-size mono', 'V' + artifact.version + ' · OPEN');
+    cardElement.addEventListener('click', () => openArtifactViewer(artifact.id, artifact.version));
+    return cardElement;
+}
+
+function artifactVersionUrl(artifactId, versionNumber, endpoint) {
+    return '/artifacts/' + encodeURIComponent(artifactId) + '/v/' + versionNumber + '/' + endpoint;
+}
+
+// The artifact viewer: the page running in a sandboxed frame (scripts only: no same origin, forms or top navigation,
+// and the core also serves it with a CSP sandbox), or its code. Versions can be switched; OPEN shows it in a new tab.
+async function openArtifactViewer(artifactId, versionNumber) {
+    closeFileViewer();
+    const viewerBackdrop = addElement(document.body, 'div', 'file-viewer-backdrop');
+    fileViewer = viewerBackdrop;
+    const viewerPanel = addElement(viewerBackdrop, 'div', 'file-viewer artifact-viewer cut');
+    viewerPanel.setAttribute('role', 'dialog');
+    const viewerHeader = addElement(viewerPanel, 'div', 'file-viewer-header');
+    const titleElement = addElement(viewerHeader, 'span', 'file-viewer-name mono', 'loading…');
+    const versionSelect = addElement(viewerHeader, 'select', 'artifact-version mono');
+    versionSelect.setAttribute('aria-label', 'Version');
+    const previewButton = addElement(viewerHeader, 'button', 'turn-action artifact-mode active', 'PREVIEW');
+    previewButton.type = 'button';
+    const codeButton = addElement(viewerHeader, 'button', 'turn-action artifact-mode', 'CODE');
+    codeButton.type = 'button';
+    const openLink = addElement(viewerHeader, 'a', 'turn-action artifact-link', 'OPEN');
+    openLink.target = '_blank';
+    openLink.rel = 'noopener noreferrer';
+    const downloadLink = addElement(viewerHeader, 'a', 'turn-action artifact-link', 'DOWNLOAD');
+    const closeButton = addElement(viewerHeader, 'button', 'file-viewer-close', '×');
+    closeButton.type = 'button';
+    closeButton.setAttribute('aria-label', 'Close');
+    const frameElement = addElement(viewerPanel, 'iframe', 'artifact-frame');
+    frameElement.setAttribute('sandbox', 'allow-scripts allow-downloads allow-modals allow-pointer-lock allow-popups');
+    frameElement.setAttribute('allowfullscreen', '');
+    frameElement.setAttribute('referrerpolicy', 'no-referrer');
+    const codeBody = addElement(viewerPanel, 'pre', 'file-viewer-body artifact-code');
+    const codeElement = addElement(codeBody, 'code', null, '');
+    codeBody.hidden = true;
+
+    viewerBackdrop.addEventListener('click', clickEvent => {
+        if (clickEvent.target === viewerBackdrop) closeFileViewer();
+    });
+    closeButton.addEventListener('click', closeFileViewer);
+
+    let artifactRecord = null;
+    try {
+        const response = await fetch('/artifacts/' + encodeURIComponent(artifactId));
+        if (fileViewer !== viewerBackdrop) return;
+        if (!response.ok) {
+            titleElement.textContent = "This artifact isn't stored on the core anymore.";
+            frameElement.remove();
+            return;
+        }
+        artifactRecord = await response.json();
+    } catch (fetchError) {
+        if (fileViewer === viewerBackdrop) titleElement.textContent = "Couldn't load the artifact: " + fetchError.message;
+        return;
+    }
+    if (fileViewer !== viewerBackdrop) return;
+
+    titleElement.textContent = artifactRecord.title;
+    viewerPanel.setAttribute('aria-label', artifactRecord.title);
+    for (const version of artifactRecord.versions) {
+        const optionElement = addElement(versionSelect, 'option', null, 'V' + version.number + (version.number === artifactRecord.latestVersion ? ' · LATEST' : ''));
+        optionElement.value = String(version.number);
+    }
+    let shownVersion = artifactRecord.versions.some(version => version.number === versionNumber) ? versionNumber : artifactRecord.latestVersion;
+    let showingCode = false;
+    let loadedCodeVersion = 0;
+
+    async function showCode() {
+        if (loadedCodeVersion === shownVersion) return;
+        loadedCodeVersion = shownVersion;
+        codeElement.textContent = 'loading…';
+        try {
+            const response = await fetch(artifactVersionUrl(artifactId, shownVersion, 'source'));
+            const sourceText = response.ok ? await response.text() : "Couldn't load this version.";
+            if (fileViewer !== viewerBackdrop || loadedCodeVersion !== shownVersion) return;
+            if (highlightingAvailable && response.ok && sourceText.length <= maximumHighlightedCharacters) codeElement.innerHTML = hljs.highlight(sourceText, { language: 'xml' }).value;
+            else codeElement.textContent = sourceText;
+        } catch (fetchError) {
+            codeElement.textContent = "Couldn't load this version: " + fetchError.message;
+        }
+    }
+
+    function showVersion() {
+        versionSelect.value = String(shownVersion);
+        const viewUrl = artifactVersionUrl(artifactId, shownVersion, 'view');
+        if (frameElement.getAttribute('src') !== viewUrl) frameElement.src = viewUrl;
+        openLink.href = viewUrl;
+        downloadLink.href = artifactVersionUrl(artifactId, shownVersion, 'source') + '?download=true';
+        frameElement.hidden = showingCode;
+        codeBody.hidden = !showingCode;
+        previewButton.classList.toggle('active', !showingCode);
+        codeButton.classList.toggle('active', showingCode);
+        if (showingCode) showCode();
+    }
+
+    versionSelect.addEventListener('change', () => {
+        shownVersion = Number(versionSelect.value);
+        showVersion();
+    });
+    previewButton.addEventListener('click', () => {
+        showingCode = false;
+        showVersion();
+    });
+    codeButton.addEventListener('click', () => {
+        showingCode = true;
+        showVersion();
+    });
+    showVersion();
 }
 
 function addToolStep(closureMessage, toolName, argumentsText, resultText, fullResultText) {
@@ -786,6 +913,10 @@ function buildConversationView(conversationView) {
             for (const sentFile of parseSentFiles(displayMessage.text)) {
                 closureMessage.openToolMarker = null;
                 addSentFileCard(closureMessage, sentFile, null);
+            }
+            for (const artifact of parseArtifacts(displayMessage.text)) {
+                closureMessage.openToolMarker = null;
+                addArtifactCard(closureMessage, artifact, null);
             }
             const memoryChange = parseMemoryChange(toolName, displayMessage.text);
             if (memoryChange) addMemoryChangeChip(closureMessage, memoryChange);
@@ -1199,6 +1330,10 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 for (const sentFile of parseSentFiles(chatEvent.result)) {
                     closureMessage.openToolMarker = null;
                     addSentFileCard(closureMessage, sentFile, statusLine);
+                }
+                for (const artifact of parseArtifacts(chatEvent.result)) {
+                    closureMessage.openToolMarker = null;
+                    addArtifactCard(closureMessage, artifact, statusLine);
                 }
                 addTurnTool(chatEvent.toolName);
                 const memoryChange = parseMemoryChange(chatEvent.toolName, chatEvent.result);

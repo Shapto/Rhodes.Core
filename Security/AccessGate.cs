@@ -55,6 +55,14 @@ public sealed class AccessGate
     public async Task InvokeAsync(HttpContext context, RequestDelegate next)
     {
         var path = context.Request.Path.Value ?? "/";
+        if (IsFromSandboxOrOtherSite(context.Request))
+        {
+            // Checked before the token and the localhost pass: an artifact page open on the laptop itself would otherwise get in.
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync("Requests from artifacts and other sites aren't allowed.");
+            return;
+        }
+
         if (OpenPaths.Contains(path) || IsAuthorized(context))
         {
             await next(context);
@@ -71,6 +79,29 @@ public sealed class AccessGate
 
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
         await context.Response.WriteAsJsonAsync("Not logged in. Open /login.html and enter the access token.");
+    }
+
+    /// <summary>
+    /// True for a request a sandboxed artifact page (an opaque origin, sent as Origin: null) or another website made.
+    /// Browsers mark those with Sec-Fetch-Site: cross-site. Only a plain top-level page load from elsewhere is let through
+    /// (a Rhodes link opened from Discord). Scripts, bots and IDEs send no Sec-Fetch headers, so they're unaffected.
+    /// </summary>
+    private static bool IsFromSandboxOrOtherSite(HttpRequest request)
+    {
+        if (request.Headers.Origin.ToString() == "null")
+        {
+            return true;
+        }
+
+        if (!string.Equals(request.Headers["Sec-Fetch-Site"].ToString(), "cross-site", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var isTopLevelPageLoad = (HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method))
+            && string.Equals(request.Headers["Sec-Fetch-Mode"].ToString(), "navigate", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(request.Headers["Sec-Fetch-Dest"].ToString(), "document", StringComparison.OrdinalIgnoreCase);
+        return !isTopLevelPageLoad;
     }
 
     private bool IsAuthorized(HttpContext context)

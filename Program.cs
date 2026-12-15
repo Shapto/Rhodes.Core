@@ -87,6 +87,11 @@ builder.Services.AddSingleton<ICoreTool, ViewImageTool>();
 builder.Services.AddSingleton<ICoreTool, DecompileTool>();
 builder.Services.AddSingleton<ICoreTool, CreateZipTool>();
 builder.Services.AddSingleton<ICoreTool, SendFilesTool>();
+// Artifacts: pages and pictures she makes for Shapto (Data/artifacts), opened from a card in the chat and run sandboxed.
+builder.Services.AddSingleton(new Rhodes.Core.Artifacts.ArtifactStore(Path.Combine(dataFolder, "artifacts")));
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Artifacts.CreateArtifactTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Artifacts.EditArtifactTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.Artifacts.ReadArtifactTool>();
 // Attached videos can be big: up to 1 GB through the upload form (UploadStore checks the real limits per kind).
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(formOptions => formOptions.MultipartBodyLengthLimit = 1100L * 1024 * 1024);
 // Closure B: his character is Data/closure-b.md (read fresh every job), his loop is WorkerRunner. Little Handy is B used
@@ -369,6 +374,7 @@ app.MapGet("/", () => Results.Redirect("/home.html"));
 app.MapGet("/status", (ModelStatusMonitor modelStatusMonitor) => modelStatusMonitor.Current);
 Rhodes.Core.SystemControl.SystemEndpoints.Map(app);
 Rhodes.Core.Files.FileEndpoints.Map(app);
+Rhodes.Core.Artifacts.ArtifactEndpoints.Map(app);
 Rhodes.Core.Scratch.ScratchEndpoints.Map(app);
 // OpenAI-compatible /v1 for IDEs (Rider, Visual Studio, VS Code): base URL http://<laptop>:<port>/v1, API key = access token.
 Rhodes.Core.Chat.OpenAiEndpoints.Map(app, dataFolder);
