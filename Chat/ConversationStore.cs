@@ -67,6 +67,9 @@ public sealed partial class ConversationStore : IDisposable
         // Who the chat talks to: 'a' (Closure) or 'b' (Closure B on haven).
         AddColumnIfMissing("talk_to", "TEXT NOT NULL DEFAULT 'a'");
 
+        // The other versions of edited or regenerated messages (ConversationBranching), as JSON; '' when there are none.
+        AddColumnIfMissing("forks_json", "TEXT NOT NULL DEFAULT ''");
+
         // The search index holds what Shapto and Closure said (not tool results or thinking), one row per message.
         // Chats from before the index existed are indexed once, the first time the core starts with it.
         using var indexExistsCommand = CreateCommand(null, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'chat_search';");
@@ -219,7 +222,7 @@ public sealed partial class ConversationStore : IDisposable
     {
         lock (databaseLock)
         {
-            using var conversationCommand = CreateCommand(null, "SELECT title, last_user_message_at, summary, summary_covers_through, tool_results_collapsed_before, created_at, title_is_manual, memory_pass_through, title_pending, review_mode, auto_approve, talk_to FROM conversations WHERE id = $id;", ("$id", conversationId));
+            using var conversationCommand = CreateCommand(null, "SELECT title, last_user_message_at, summary, summary_covers_through, tool_results_collapsed_before, created_at, title_is_manual, memory_pass_through, title_pending, review_mode, auto_approve, talk_to, forks_json FROM conversations WHERE id = $id;", ("$id", conversationId));
             using var conversationReader = conversationCommand.ExecuteReader();
             if (!conversationReader.Read())
             {
@@ -240,6 +243,7 @@ public sealed partial class ConversationStore : IDisposable
                 ReviewMode = conversationReader.IsDBNull(9) ? null : Rhodes.Core.Chat.ReviewModes.Parse(conversationReader.GetString(9)),
                 AutoApprove = conversationReader.GetInt64(10) != 0,
                 TalkTo = conversationReader.GetString(11) == Conversation.TalkToB ? Conversation.TalkToB : Conversation.TalkToA,
+                Forks = ConversationBranching.Deserialize(conversationReader.GetString(12)),
             };
 
             using var messagesCommand = CreateCommand(null, "SELECT message_json FROM conversation_messages WHERE conversation_id = $id ORDER BY position;", ("$id", conversationId));
@@ -255,12 +259,25 @@ public sealed partial class ConversationStore : IDisposable
 
     public void SaveCompaction(Conversation conversation)
     {
+        // Versions of messages the summary now covers can't be switched to anymore.
+        ConversationBranching.DropCompactedForks(conversation);
         lock (databaseLock)
         {
-            Execute(null, "UPDATE conversations SET summary = $summary, summary_covers_through = $summaryCoversThrough, tool_results_collapsed_before = $toolResultsCollapsedBefore WHERE id = $id;",
+            Execute(null, "UPDATE conversations SET summary = $summary, summary_covers_through = $summaryCoversThrough, tool_results_collapsed_before = $toolResultsCollapsedBefore, forks_json = $forksJson WHERE id = $id;",
                 ("$summary", conversation.Summary),
                 ("$summaryCoversThrough", conversation.SummaryCoversThrough),
                 ("$toolResultsCollapsedBefore", conversation.ToolResultsCollapsedBefore),
+                ("$forksJson", ConversationBranching.Serialize(conversation.Forks)),
+                ("$id", conversation.Id));
+        }
+    }
+
+    public void SaveForks(Conversation conversation)
+    {
+        lock (databaseLock)
+        {
+            Execute(null, "UPDATE conversations SET forks_json = $forksJson WHERE id = $id;",
+                ("$forksJson", ConversationBranching.Serialize(conversation.Forks)),
                 ("$id", conversation.Id));
         }
     }

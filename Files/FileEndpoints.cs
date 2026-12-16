@@ -1,7 +1,6 @@
 using System.IO.Compression;
 using System.Text;
 using Microsoft.AspNetCore.StaticFiles;
-using Rhodes.Core.ArtifactPages;
 
 namespace Rhodes.Core.Files;
 
@@ -138,7 +137,7 @@ public static class FileEndpoints
         var extension = Path.GetExtension(filePath);
         if (extension.Equals(".html", StringComparison.OrdinalIgnoreCase) || extension.Equals(".htm", StringComparison.OrdinalIgnoreCase) || extension.Equals(".xhtml", StringComparison.OrdinalIgnoreCase))
         {
-            httpContext.Response.Headers.ContentSecurityPolicy = ArtifactEndpoints.SandboxPolicy;
+            httpContext.Response.Headers.ContentSecurityPolicy = Rhodes.Core.ArtifactPages.ArtifactEndpoints.SandboxPolicy;
         }
     }
 

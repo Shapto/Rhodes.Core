@@ -174,6 +174,56 @@ main {
     }
 }
 
+/* ---------- side panel: artifacts, pictures and files open beside the chat ---------- */
+
+/* Closed, it takes no room. Open, the chat and the panel share the middle, the panel a bit wider. */
+aside.side-panel {
+    display: none;
+}
+
+.page.side-open {
+    grid-template-columns: var(--sidebar-width) minmax(400px, 1fr) minmax(0, 1.25fr) var(--readouts-width);
+}
+
+    .page.side-open main {
+        margin: 0 0 0 auto;
+    }
+
+    /* The narrower chat column: the page links wrap under the name instead of running into the panel. */
+    .page.side-open main > header {
+        flex-wrap: wrap;
+    }
+
+    .page.side-open .page-switch {
+        flex-wrap: wrap;
+    }
+
+    .page.side-open aside.side-panel {
+        display: flex;
+        position: sticky;
+        top: 0;
+        align-self: start;
+        height: 100vh;
+        min-width: 0;
+        box-sizing: border-box;
+        padding: 18px 20px 18px 0;
+    }
+
+.side-panel-inner {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border-top: 2px solid var(--accent);
+}
+
+@media (max-width: 1360px) {
+    .page.side-open {
+        grid-template-columns: var(--sidebar-width) minmax(400px, 1fr) minmax(0, 1.25fr);
+    }
+}
+
 /* Phone width: the chat list becomes a drawer from the left too. */
 @media (max-width: 760px) {
     .page {
@@ -1453,6 +1503,56 @@ textarea {
     height: 100%;
 }
 
+.viewer-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+.file-viewer-backdrop.lightbox {
+    flex-direction: column;
+    gap: 10px;
+    background: rgba(0, 0, 0, 0.88);
+    cursor: zoom-out;
+}
+
+.lightbox-media {
+    max-width: 100%;
+    max-height: calc(100% - 40px);
+    object-fit: contain;
+    cursor: default;
+}
+
+.lightbox-caption {
+    display: flex;
+    gap: 16px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+    .lightbox-caption a {
+        color: var(--accent-link);
+    }
+
+.side-panel-inner .file-viewer-body {
+    flex: 1;
+    min-height: 0;
+}
+
+.attachment-pictures {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0;
+}
+
+    .attachment-pictures .sent-image img {
+        max-width: min(100%, 360px);
+        max-height: 260px;
+    }
+
 .artifact-version {
     min-height: 26px;
     padding: 0 6px;
@@ -1680,3 +1780,147 @@ a.turn-action.artifact-link {
     border-left: 1px solid var(--line);
 }
 
+
+/* ---------- chat mechanics: inline edit, versions, copy, retry, export, maths, diagrams ---------- */
+
+.pin-button.copy-reply:hover {
+    color: var(--accent);
+}
+
+.inline-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 4px 0;
+}
+
+.inline-editor-input {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 40px;
+    padding: 8px 10px;
+    border: 1px solid var(--accent);
+    background: var(--ground);
+    color: var(--text-strong);
+    font: 15px/1.55 Barlow, sans-serif;
+    resize: vertical;
+    outline: none;
+}
+
+.inline-editor-buttons {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.inline-editor-hint {
+    flex: 1;
+    font-size: 11px;
+    color: var(--text-faint);
+}
+
+.turn-action.send-edit {
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+.variant-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+    .variant-switcher button {
+        min-width: 24px;
+        min-height: 22px;
+        border: 0;
+        background: none;
+        color: var(--text-muted);
+        font: 11px 'JetBrains Mono', monospace;
+        cursor: pointer;
+    }
+
+        .variant-switcher button:hover:not(:disabled) {
+            color: var(--accent);
+        }
+
+    .variant-count {
+        min-width: 42px;
+        text-align: center;
+    }
+
+.retry-button {
+    align-self: flex-start;
+    margin-top: 6px;
+}
+
+.chat-export {
+    right: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-decoration: none;
+}
+
+    .chat-export:hover {
+        color: var(--accent);
+    }
+
+.chat-entry {
+    padding-right: 52px;
+}
+
+.markdown .katex-display {
+    margin: 0.6em 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 2px 0;
+}
+
+.markdown .katex {
+    font-size: 1.08em;
+}
+
+.mermaid-diagram {
+    position: relative;
+    margin: 0 0 0.75em;
+    padding: 14px;
+    border: 1px solid var(--line);
+    background: var(--ground);
+    overflow-x: auto;
+    text-align: center;
+}
+
+    .mermaid-diagram svg {
+        max-width: 100%;
+        height: auto;
+    }
+
+.variant-switcher .switcher-edit {
+    min-width: 0;
+    margin-left: 8px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    color: var(--text-faint);
+}
+
+.turn-actions.hover-only,
+.switcher-edit.hover-only {
+    opacity: 0;
+    transition: opacity 0.15s;
+}
+
+.message:hover .hover-only,
+.message:focus-within .hover-only {
+    opacity: 1;
+}
+
+@media (hover: none) {
+    .turn-actions.hover-only,
+    .switcher-edit.hover-only {
+        opacity: 1;
+    }
+}

@@ -76,6 +76,70 @@ function readStoredConversationId() {
     return readStorage(conversationStorageKey);
 }
 
+// ---------- drafts and scroll positions, per chat ----------
+// Unsent text in the box is kept per chat (and for a new chat), so switching chats or reloading doesn't lose it.
+// Each chat also remembers where it was scrolled to. Both live in this browser's storage; the core never sees them.
+
+const draftsStorageKey = 'rhodes.drafts';
+const scrollStorageKey = 'rhodes.scrollPositions';
+const maximumRememberedChats = 60;
+
+function readStoredMap(storageKey) {
+    try { return JSON.parse(readStorage(storageKey) || '{}') || {}; } catch { return {}; }
+}
+
+// Writes the map back, keeping only the most recently touched chats.
+function writeStoredMap(storageKey, storedMap) {
+    const entries = Object.entries(storedMap).sort((first, second) => (second[1].at || 0) - (first[1].at || 0)).slice(0, maximumRememberedChats);
+    writeStorage(storageKey, entries.length > 0 ? JSON.stringify(Object.fromEntries(entries)) : null);
+}
+
+function draftKey() {
+    return currentConversationId || 'new';
+}
+
+function saveDraft() {
+    const drafts = readStoredMap(draftsStorageKey);
+    if (messageInput.value.trim()) drafts[draftKey()] = { text: messageInput.value, at: Date.now() };
+    else delete drafts[draftKey()];
+    writeStoredMap(draftsStorageKey, drafts);
+}
+
+function clearDraft() {
+    const drafts = readStoredMap(draftsStorageKey);
+    delete drafts[draftKey()];
+    writeStoredMap(draftsStorageKey, drafts);
+}
+
+function restoreDraft() {
+    const draft = readStoredMap(draftsStorageKey)[draftKey()];
+    messageInput.value = draft ? draft.text : '';
+    resizeMessageInput();
+}
+
+let scrollSaveTimer = null;
+
+function rememberScrollPosition() {
+    if (!currentConversationId || scrollSaveTimer) return;
+    scrollSaveTimer = setTimeout(() => {
+        scrollSaveTimer = null;
+        if (!currentConversationId) return;
+        const positions = readStoredMap(scrollStorageKey);
+        positions[currentConversationId] = { y: Math.round(window.scrollY), atEnd: isNearBottom(), at: Date.now() };
+        writeStoredMap(scrollStorageKey, positions);
+    }, 250);
+}
+
+function restoreScrollPosition(conversationId) {
+    const position = readStoredMap(scrollStorageKey)[conversationId];
+    if (position && !position.atEnd) {
+        window.scrollTo(0, position.y);
+        updateJumpButton();
+    } else {
+        scrollToBottom();
+    }
+}
+
 function storeConversationId(conversationId) {
     currentConversationId = conversationId;
     writeStorage(conversationStorageKey, conversationId);
@@ -131,39 +195,24 @@ function closeFileViewer() {
 }
 
 async function openFileViewer(uploadId, fileName, estimatedTokens) {
-    closeFileViewer();
-    const viewerBackdrop = addElement(document.body, 'div', 'file-viewer-backdrop');
-    fileViewer = viewerBackdrop;
-    const viewerPanel = addElement(viewerBackdrop, 'div', 'file-viewer cut');
-    viewerPanel.setAttribute('role', 'dialog');
-    viewerPanel.setAttribute('aria-label', fileName);
-    const viewerHeader = addElement(viewerPanel, 'div', 'file-viewer-header');
-    addElement(viewerHeader, 'span', 'file-viewer-name mono', fileName);
-    addElement(viewerHeader, 'span', 'file-viewer-size mono', estimatedTokens ? formatTokens(estimatedTokens) + ' TOK' : '');
-    const copyButton = addElement(viewerHeader, 'button', 'turn-action', 'COPY');
+    const viewerShell = openViewerShell(fileName, false);
+    addElement(viewerShell.actionsElement, 'span', 'file-viewer-size mono', estimatedTokens ? formatTokens(estimatedTokens) + ' TOK' : '');
+    const copyButton = addElement(viewerShell.actionsElement, 'button', 'turn-action', 'COPY');
     copyButton.type = 'button';
-    const closeButton = addElement(viewerHeader, 'button', 'file-viewer-close', '×');
-    closeButton.type = 'button';
-    closeButton.setAttribute('aria-label', 'Close');
-    const viewerBody = addElement(viewerPanel, 'pre', 'file-viewer-body');
+    const viewerBody = addElement(viewerShell.containerElement, 'pre', 'file-viewer-body');
     const viewerCode = addElement(viewerBody, 'code', null, 'loading…');
-
-    viewerBackdrop.addEventListener('click', clickEvent => {
-        if (clickEvent.target === viewerBackdrop) closeFileViewer();
-    });
-    closeButton.addEventListener('click', closeFileViewer);
 
     let fileText = '';
     try {
         const response = await fetch('/uploads/' + encodeURIComponent(uploadId));
         fileText = response.ok ? await response.text() : '';
-        if (fileViewer !== viewerBackdrop) return;
+        if (!viewerShell.isCurrent()) return;
         if (!response.ok) {
             viewerCode.textContent = "This file isn't stored on the core anymore.";
             return;
         }
     } catch (fetchError) {
-        if (fileViewer === viewerBackdrop) viewerCode.textContent = "Couldn't load the file: " + fetchError.message;
+        if (viewerShell.isCurrent()) viewerCode.textContent = "Couldn't load the file: " + fetchError.message;
         return;
     }
 
@@ -198,7 +247,7 @@ function addFileName(chipElement, attachment) {
     fileButton.title = 'Open ' + attachment.fileName;
     fileButton.addEventListener('click', clickEvent => {
         clickEvent.stopPropagation();
-        if (isImageAttachment(attachment) || isVideoAttachment(attachment)) window.open('/uploads/' + encodeURIComponent(attachment.id) + '/raw', '_blank', 'noopener');
+        if (isImageAttachment(attachment) || isVideoAttachment(attachment)) openMediaViewer('/uploads/' + encodeURIComponent(attachment.id) + '/raw', attachment.fileName, isVideoAttachment(attachment));
         else openFileViewer(attachment.id, attachment.fileName, attachment.estimatedTokens);
     });
     return fileButton;
@@ -218,14 +267,121 @@ function decorateCodeBlock(preElement) {
     });
 }
 
-function renderAnswer(answer) {
+// ---------- maths (KaTeX) ----------
+// $…$ and \(…\) inline, $$…$$ and \[…\] as a block. Code blocks and `code` are left alone. Maths is taken out before
+// Markdown runs (so _ and * inside it aren't read as emphasis), and KaTeX's output goes back in after sanitizing.
+// A lone $ is only maths when it hugs its content: "$5 and $10" stays text.
+
+const mathAvailable = typeof window.katex !== 'undefined';
+const codeSegmentPattern = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/;
+const mathPattern = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<![\\$\w])\$(?=[^\s$])((?:[^$\n\\]|\\.)+?)(?<=[^\s\\])\$(?![\w$])/g;
+
+function extractMath(rawText) {
+    const formulas = [];
+    const pieces = rawText.split(codeSegmentPattern).map((piece, pieceIndex) => {
+        if (pieceIndex % 2 === 1) return piece;
+        return piece.replace(mathPattern, (match, blockDollars, blockBrackets, inlineParentheses, inlineDollars) => {
+            const isBlock = blockDollars !== undefined || blockBrackets !== undefined;
+            formulas.push({ source: (blockDollars ?? blockBrackets ?? inlineParentheses ?? inlineDollars).trim(), isBlock });
+            const placeholder = 'RHODESMATH' + (formulas.length - 1) + 'END';
+            return isBlock ? '\n\n' + placeholder + '\n\n' : placeholder;
+        });
+    });
+    return { text: pieces.join(''), formulas };
+}
+
+function putMathBack(html, formulas) {
+    return html.replace(/(<p>)?RHODESMATH(\d+)END(<\/p>)?/g, (match, openingTag, formulaIndex, closingTag) => {
+        const formula = formulas[Number(formulaIndex)];
+        if (!formula) return match;
+        const rendered = katex.renderToString(formula.source, { displayMode: formula.isBlock, throwOnError: false, output: 'html', trust: false, strict: 'ignore' });
+        // A block formula stood in its own paragraph; it replaces that paragraph.
+        if (formula.isBlock && openingTag && closingTag) return rendered;
+        return (openingTag || '') + rendered + (closingTag || '');
+    });
+}
+
+// ---------- diagrams (Mermaid) ----------
+// A ```mermaid block in a finished reply is drawn as a diagram, with SOURCE to see the code. Mermaid is big, so it's
+// loaded the first time a diagram shows up. Labels are plain SVG text and the SVG is sanitized, so nothing in it runs.
+
+let mermaidLoading = null;
+let mermaidDiagramCount = 0;
+
+function loadMermaid() {
+    if (!mermaidLoading) {
+        mermaidLoading = new Promise((resolve, reject) => {
+            const scriptElement = document.createElement('script');
+            scriptElement.src = 'lib/mermaid/mermaid.min.js';
+            scriptElement.onload = () => {
+                window.mermaid.initialize({
+                    startOnLoad: false,
+                    securityLevel: 'strict',
+                    theme: 'dark',
+                    htmlLabels: false,
+                    flowchart: { htmlLabels: false },
+                    themeVariables: { primaryColor: '#231d33', primaryBorderColor: '#b18cff', lineColor: '#9aa6ad', fontFamily: 'Barlow, sans-serif' },
+                });
+                resolve(window.mermaid);
+            };
+            scriptElement.onerror = () => reject(new Error("Couldn't load lib/mermaid/mermaid.min.js"));
+            document.head.appendChild(scriptElement);
+        });
+    }
+    return mermaidLoading;
+}
+
+async function drawMermaidBlocks(containerElement) {
+    const mermaidBlocks = [...containerElement.querySelectorAll('pre > code.language-mermaid')];
+    if (mermaidBlocks.length === 0) return;
+    let mermaidLibrary;
+    try {
+        mermaidLibrary = await loadMermaid();
+    } catch {
+        return;
+    }
+    for (const codeElement of mermaidBlocks) {
+        const preElement = codeElement.parentElement;
+        if (!preElement.isConnected || preElement.dataset.diagram) continue;
+        preElement.dataset.diagram = 'pending';
+        const source = codeElement.textContent;
+        try {
+            const { svg } = await mermaidLibrary.render('mermaid-diagram-' + (++mermaidDiagramCount), source);
+            if (!preElement.isConnected) continue;
+            const diagramElement = document.createElement('div');
+            diagramElement.className = 'mermaid-diagram';
+            diagramElement.innerHTML = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } });
+            const sourceButton = addElement(diagramElement, 'button', 'copy-button', 'SOURCE');
+            sourceButton.type = 'button';
+            sourceButton.title = 'Show the Mermaid code';
+            preElement.before(diagramElement);
+            preElement.hidden = true;
+            preElement.dataset.diagram = 'drawn';
+            sourceButton.addEventListener('click', () => {
+                preElement.hidden = !preElement.hidden;
+                sourceButton.textContent = preElement.hidden ? 'SOURCE' : 'HIDE';
+            });
+        } catch (diagramError) {
+            preElement.dataset.diagram = 'failed';
+            preElement.title = "Mermaid couldn't draw this: " + (diagramError && diagramError.message ? diagramError.message : diagramError);
+        }
+    }
+}
+
+// streaming: true while tokens are still arriving. Diagrams are only drawn once the part is finished.
+function renderAnswer(answer, streaming) {
     answer.renderScheduled = false;
     if (!markdownAvailable) {
+        answer.element.rawMarkdown = answer.rawText;
         answer.element.textContent = answer.rawText;
         return;
     }
-    answer.element.innerHTML = DOMPurify.sanitize(marked.parse(answer.rawText, { gfm: true, breaks: true }));
+    answer.element.rawMarkdown = answer.rawText;
+    const { text, formulas } = mathAvailable ? extractMath(answer.rawText) : { text: answer.rawText, formulas: [] };
+    const safeHtml = DOMPurify.sanitize(marked.parse(text, { gfm: true, breaks: true }));
+    answer.element.innerHTML = formulas.length > 0 ? putMathBack(safeHtml, formulas) : safeHtml;
     answer.element.querySelectorAll('pre').forEach(decorateCodeBlock);
+    if (!streaming) drawMermaidBlocks(answer.element);
 }
 
 // While streaming, re-render at most once per frame instead of on every token.
@@ -234,7 +390,7 @@ function scheduleAnswerRender(answer) {
     answer.renderScheduled = true;
     requestAnimationFrame(() => {
         const wasNearBottom = isNearBottom();
-        renderAnswer(answer);
+        renderAnswer(answer, true);
         if (wasNearBottom) scrollToBottom();
         else updateJumpButton();
     });
@@ -268,6 +424,24 @@ function addAttachmentChips(parentElement, attachments) {
     return attachmentRow;
 }
 
+// The pictures he attached, shown in his message instead of only as chips. Click opens one whole in the viewer.
+function addAttachmentPictures(parentElement, attachments) {
+    const pictures = attachments.filter(attachment => attachment.id && isImageAttachment(attachment));
+    if (pictures.length === 0) return;
+    const pictureRow = addElement(parentElement, 'div', 'attachment-pictures');
+    for (const attachment of pictures) {
+        const pictureLink = addElement(pictureRow, 'a', 'sent-image');
+        pictureLink.href = '/uploads/' + encodeURIComponent(attachment.id) + '/raw';
+        pictureLink.target = '_blank';
+        pictureLink.rel = 'noopener';
+        const pictureImage = addElement(pictureLink, 'img', null);
+        pictureImage.src = pictureLink.href;
+        pictureImage.loading = 'lazy';
+        pictureImage.alt = attachment.fileName;
+        openLinkInViewer(pictureLink, attachment.fileName);
+    }
+}
+
 function createUserMessage(parentElement, messageText, attachments, sentAt, isSummarized) {
     const messageElement = addElement(parentElement, 'div', 'message from-user' + (isSummarized ? ' summarized' : ''));
     messageElement.messageText = messageText;
@@ -279,6 +453,7 @@ function createUserMessage(parentElement, messageText, attachments, sentAt, isSu
     const sentTimeElement = addElement(nameLine, 'span', 'sent-time mono', formatSentTime(sentAt));
     if (sentAt) sentTimeElement.title = new Date(sentAt).toLocaleString();
     if (messageText) addElement(bodyElement, 'p', 'text user', messageText);
+    addAttachmentPictures(bodyElement, messageElement.attachments);
     const attachmentRow = messageElement.attachments.length > 0 ? addAttachmentChips(bodyElement, messageElement.attachments) : null;
     return { messageElement, bodyElement, attachmentRow };
 }
@@ -293,6 +468,22 @@ function showSpeaker(closureMessage, answeredBy) {
     }
 }
 
+// COPY by her name: the whole reply as Markdown, every part of it (not the thinking or tool steps).
+function addCopyReplyButton(nameLine, messageElement) {
+    const copyButton = addElement(nameLine, 'button', 'pin-button copy-reply mono', 'COPY');
+    copyButton.type = 'button';
+    copyButton.title = 'Copy the whole reply as Markdown';
+    copyButton.addEventListener('click', async () => {
+        const replyText = [...messageElement.querySelectorAll('.text.closure')]
+            .map(answerElement => (answerElement.rawMarkdown ?? answerElement.innerText).trim())
+            .filter(Boolean)
+            .join('\n\n');
+        await copyText(replyText);
+        copyButton.textContent = 'COPIED';
+        setTimeout(() => { copyButton.textContent = 'COPY'; }, 1200);
+    });
+}
+
 function createClosureMessage(parentElement, isSummarized) {
     const messageElement = addElement(parentElement, 'div', 'message from-closure' + (isSummarized ? ' summarized' : ''));
     const avatarElement = addElement(messageElement, 'div', 'avatar closure cut-small label', 'C');
@@ -301,6 +492,7 @@ function createClosureMessage(parentElement, isSummarized) {
     const nameElement = addElement(nameLine, 'span', 'name closure label', 'CLOSURE');
     const sentTimeElement = addElement(nameLine, 'span', 'sent-time mono');
     const metaLine = addElement(nameLine, 'span', 'meta-line mono');
+    addCopyReplyButton(nameLine, messageElement);
     const workedDetails = addElement(bodyElement, 'details', 'worked');
     const workedSummary = addElement(workedDetails, 'summary', null, 'THINKING');
     const thinkingText = addElement(workedDetails, 'div', 'thinking-text');
@@ -377,6 +569,7 @@ function addSentFileCard(closureMessage, sentFile, beforeElement) {
         previewImage.src = previewLink.href;
         previewImage.loading = 'lazy';
         previewImage.alt = sentFile.fileName;
+        openLinkInViewer(previewLink, sentFile.fileName);
     }
     const cardElement = beforeElement ? createElementBefore(beforeElement, 'a', 'sent-file') : addElement(closureMessage.bodyElement, 'a', 'sent-file');
     cardElement.href = '/outbox/' + encodeURIComponent(sentFile.id);
@@ -403,46 +596,135 @@ function artifactVersionUrl(artifactId, versionNumber, endpoint) {
     return '/artifacts/' + encodeURIComponent(artifactId) + '/v/' + versionNumber + '/' + endpoint;
 }
 
+// ---------- viewer: a panel docked beside the chat on wide screens, a pop-up on narrow ones ----------
+
+const sidePanelElement = document.getElementById('sidePanel');
+// Wide enough for the chat and a useful panel side by side; narrower windows get the pop-up instead.
+const sidePanelQuery = window.matchMedia('(min-width: 1100px)');
+let sidePanelToken = 0;
+
+function closeSidePanel() {
+    if (!page.classList.contains('side-open')) return false;
+    page.classList.remove('side-open');
+    sidePanelElement.replaceChildren();
+    sidePanelToken++;
+    return true;
+}
+
+sidePanelQuery.addEventListener('change', () => {
+    if (!sidePanelQuery.matches) closeSidePanel();
+});
+
+// The frame every viewer is built in: a header (title, then whatever buttons the caller adds, then ×) and a body.
+// isCurrent() turns false once the viewer is closed or replaced, so slow loads don't write into a newer one.
+function openViewerShell(titleText, wide) {
+    closeFileViewer();
+    let containerElement;
+    let isCurrent;
+    if (sidePanelQuery.matches) {
+        sidePanelElement.replaceChildren();
+        const token = ++sidePanelToken;
+        page.classList.add('side-open');
+        containerElement = addElement(sidePanelElement, 'div', 'side-panel-inner cut');
+        isCurrent = () => token === sidePanelToken && page.classList.contains('side-open');
+    } else {
+        closeSidePanel();
+        const viewerBackdrop = addElement(document.body, 'div', 'file-viewer-backdrop');
+        fileViewer = viewerBackdrop;
+        containerElement = addElement(viewerBackdrop, 'div', 'file-viewer cut' + (wide ? ' artifact-viewer' : ''));
+        viewerBackdrop.addEventListener('click', clickEvent => {
+            if (clickEvent.target === viewerBackdrop) closeFileViewer();
+        });
+        isCurrent = () => fileViewer === viewerBackdrop;
+    }
+    containerElement.setAttribute('role', 'dialog');
+    containerElement.setAttribute('aria-label', titleText);
+    const headerElement = addElement(containerElement, 'div', 'file-viewer-header');
+    const titleElement = addElement(headerElement, 'span', 'file-viewer-name mono', titleText);
+    const actionsElement = addElement(headerElement, 'div', 'viewer-actions');
+    const closeButton = addElement(headerElement, 'button', 'file-viewer-close', '×');
+    closeButton.type = 'button';
+    closeButton.setAttribute('aria-label', 'Close');
+    closeButton.addEventListener('click', () => {
+        if (!closeFileViewer()) closeSidePanel();
+    });
+    return { containerElement, headerElement, titleElement, actionsElement, isCurrent };
+}
+
+function addViewerLink(viewerShell, text, href, download) {
+    const linkElement = addElement(viewerShell.actionsElement, 'a', 'turn-action artifact-link', text);
+    if (href) linkElement.href = href;
+    if (download !== undefined) linkElement.download = download;
+    else {
+        linkElement.target = '_blank';
+        linkElement.rel = 'noopener noreferrer';
+    }
+    return linkElement;
+}
+
+// A picture or video (an attachment, a file she sent, a still she was shown), shown full-screen over the page like in
+// other chat apps: the picture stays in the chat, this is only the closer look. A click anywhere (or Esc) closes it.
+function openMediaViewer(mediaUrl, titleText, isVideo) {
+    closeFileViewer();
+    const viewerBackdrop = addElement(document.body, 'div', 'file-viewer-backdrop lightbox');
+    fileViewer = viewerBackdrop;
+    viewerBackdrop.setAttribute('role', 'dialog');
+    viewerBackdrop.setAttribute('aria-label', titleText);
+    const mediaElement = addElement(viewerBackdrop, isVideo ? 'video' : 'img', 'lightbox-media');
+    if (isVideo) {
+        mediaElement.controls = true;
+        mediaElement.autoplay = true;
+    } else {
+        mediaElement.alt = titleText;
+    }
+    mediaElement.src = mediaUrl;
+    const captionElement = addElement(viewerBackdrop, 'div', 'lightbox-caption mono');
+    addElement(captionElement, 'span', null, titleText);
+    const openLink = addElement(captionElement, 'a', null, 'OPEN ORIGINAL');
+    openLink.href = mediaUrl;
+    openLink.target = '_blank';
+    openLink.rel = 'noopener noreferrer';
+    viewerBackdrop.addEventListener('click', clickEvent => {
+        // A video's own controls and the link keep working; any other click closes.
+        if (clickEvent.target === openLink || (isVideo && clickEvent.target === mediaElement)) return;
+        closeFileViewer();
+    });
+}
+
+// A link to a picture that opens it full-screen instead of in a new tab (middle-click still opens a tab).
+function openLinkInViewer(linkElement, titleText) {
+    linkElement.addEventListener('click', clickEvent => {
+        if (clickEvent.button !== 0 || clickEvent.ctrlKey || clickEvent.metaKey || clickEvent.shiftKey) return;
+        clickEvent.preventDefault();
+        openMediaViewer(linkElement.href, titleText, false);
+    });
+}
+
 // The artifact viewer: the page running in a sandboxed frame (scripts only: no same origin, forms or top navigation,
 // and the core also serves it with a CSP sandbox), or its code. Versions can be switched; OPEN shows it in a new tab.
 async function openArtifactViewer(artifactId, versionNumber) {
-    closeFileViewer();
-    const viewerBackdrop = addElement(document.body, 'div', 'file-viewer-backdrop');
-    fileViewer = viewerBackdrop;
-    const viewerPanel = addElement(viewerBackdrop, 'div', 'file-viewer artifact-viewer cut');
-    viewerPanel.setAttribute('role', 'dialog');
-    const viewerHeader = addElement(viewerPanel, 'div', 'file-viewer-header');
-    const titleElement = addElement(viewerHeader, 'span', 'file-viewer-name mono', 'loading…');
-    const versionSelect = addElement(viewerHeader, 'select', 'artifact-version mono');
+    const viewerShell = openViewerShell('loading…', true);
+    const { containerElement, titleElement, actionsElement, isCurrent } = viewerShell;
+    const versionSelect = addElement(actionsElement, 'select', 'artifact-version mono');
     versionSelect.setAttribute('aria-label', 'Version');
-    const previewButton = addElement(viewerHeader, 'button', 'turn-action artifact-mode active', 'PREVIEW');
+    const previewButton = addElement(actionsElement, 'button', 'turn-action artifact-mode active', 'PREVIEW');
     previewButton.type = 'button';
-    const codeButton = addElement(viewerHeader, 'button', 'turn-action artifact-mode', 'CODE');
+    const codeButton = addElement(actionsElement, 'button', 'turn-action artifact-mode', 'CODE');
     codeButton.type = 'button';
-    const openLink = addElement(viewerHeader, 'a', 'turn-action artifact-link', 'OPEN');
-    openLink.target = '_blank';
-    openLink.rel = 'noopener noreferrer';
-    const downloadLink = addElement(viewerHeader, 'a', 'turn-action artifact-link', 'DOWNLOAD');
-    const closeButton = addElement(viewerHeader, 'button', 'file-viewer-close', '×');
-    closeButton.type = 'button';
-    closeButton.setAttribute('aria-label', 'Close');
-    const frameElement = addElement(viewerPanel, 'iframe', 'artifact-frame');
+    const openLink = addViewerLink(viewerShell, 'OPEN', null);
+    const downloadLink = addViewerLink(viewerShell, 'DOWNLOAD', null, '');
+    const frameElement = addElement(containerElement, 'iframe', 'artifact-frame');
     frameElement.setAttribute('sandbox', 'allow-scripts allow-downloads allow-modals allow-pointer-lock allow-popups');
     frameElement.setAttribute('allowfullscreen', '');
     frameElement.setAttribute('referrerpolicy', 'no-referrer');
-    const codeBody = addElement(viewerPanel, 'pre', 'file-viewer-body artifact-code');
+    const codeBody = addElement(containerElement, 'pre', 'file-viewer-body artifact-code');
     const codeElement = addElement(codeBody, 'code', null, '');
     codeBody.hidden = true;
-
-    viewerBackdrop.addEventListener('click', clickEvent => {
-        if (clickEvent.target === viewerBackdrop) closeFileViewer();
-    });
-    closeButton.addEventListener('click', closeFileViewer);
 
     let artifactRecord = null;
     try {
         const response = await fetch('/artifacts/' + encodeURIComponent(artifactId));
-        if (fileViewer !== viewerBackdrop) return;
+        if (!isCurrent()) return;
         if (!response.ok) {
             titleElement.textContent = "This artifact isn't stored on the core anymore.";
             frameElement.remove();
@@ -450,13 +732,13 @@ async function openArtifactViewer(artifactId, versionNumber) {
         }
         artifactRecord = await response.json();
     } catch (fetchError) {
-        if (fileViewer === viewerBackdrop) titleElement.textContent = "Couldn't load the artifact: " + fetchError.message;
+        if (isCurrent()) titleElement.textContent = "Couldn't load the artifact: " + fetchError.message;
         return;
     }
-    if (fileViewer !== viewerBackdrop) return;
+    if (!isCurrent()) return;
 
     titleElement.textContent = artifactRecord.title;
-    viewerPanel.setAttribute('aria-label', artifactRecord.title);
+    containerElement.setAttribute('aria-label', artifactRecord.title);
     for (const version of artifactRecord.versions) {
         const optionElement = addElement(versionSelect, 'option', null, 'V' + version.number + (version.number === artifactRecord.latestVersion ? ' · LATEST' : ''));
         optionElement.value = String(version.number);
@@ -472,7 +754,7 @@ async function openArtifactViewer(artifactId, versionNumber) {
         try {
             const response = await fetch(artifactVersionUrl(artifactId, shownVersion, 'source'));
             const sourceText = response.ok ? await response.text() : "Couldn't load this version.";
-            if (fileViewer !== viewerBackdrop || loadedCodeVersion !== shownVersion) return;
+            if (!isCurrent() || loadedCodeVersion !== shownVersion) return;
             if (highlightingAvailable && response.ok && sourceText.length <= maximumHighlightedCharacters) codeElement.innerHTML = hljs.highlight(sourceText, { language: 'xml' }).value;
             else codeElement.textContent = sourceText;
         } catch (fetchError) {
@@ -508,6 +790,12 @@ async function openArtifactViewer(artifactId, versionNumber) {
     showVersion();
 }
 
+// While she's working, a new artifact (or a new version) opens beside the chat by itself, like Claude's.
+// Only when the panel fits: on a narrow screen a pop-up appearing mid-reply would cover what she's writing.
+function showNewArtifact(artifact) {
+    if (sidePanelQuery.matches) openArtifactViewer(artifact.id, artifact.version);
+}
+
 function addToolStep(closureMessage, toolName, argumentsText, resultText, fullResultText) {
     const stepElement = addElement(closureMessage.workedDetails, 'div', 'tool-step');
     addElement(stepElement, 'span', 'tool-chip', toolName + (argumentsText ? ' ' + argumentsText : ''));
@@ -520,6 +808,7 @@ function addToolStep(closureMessage, toolName, argumentsText, resultText, fullRe
             stillLink.href = '/uploads/' + encodeURIComponent(imageId) + '/raw';
             stillLink.target = '_blank';
             stillLink.rel = 'noopener';
+            openLinkInViewer(stillLink, 'still');
             const stillImage = addElement(stillLink, 'img', null);
             stillImage.src = stillLink.href;
             stillImage.loading = 'lazy';
@@ -566,7 +855,7 @@ function addCompactionSeparator(parentElement, summaryText, coveredMessageCount)
     });
 }
 
-// ---------- regenerate / edit (the last turn only) ----------
+// ---------- edit any message, regenerate, versions ----------
 
 function lastMessageElement(className) {
     const matchingElements = messagesElement.querySelectorAll('.message.' + className);
@@ -578,40 +867,120 @@ function canChangeLastTurn() {
     return lastUserElement !== null && !lastUserElement.classList.contains('summarized') && currentConversationId !== null;
 }
 
+// One of his messages can be edited when the core has it (it has an index) and it isn't in the compacted part.
+// The last one can always be edited: if the core never kept it (a failed turn), the edit goes out as a new message.
+function canEditMessage(userElement) {
+    if (!userElement || userElement.classList.contains('summarized') || currentConversationId === null) return false;
+    return userElement === lastMessageElement('from-user') || Number.isInteger(userElement.coreIndex);
+}
+
 function refreshTurnActions() {
-    messagesElement.querySelectorAll('.turn-actions').forEach(actionRow => actionRow.remove());
-    if (!canChangeLastTurn() || activeTurnController || compactionInProgress) return;
+    messagesElement.querySelectorAll('.turn-actions, .switcher-edit').forEach(actionElement => actionElement.remove());
+    const locked = Boolean(activeTurnController) || compactionInProgress;
+    messagesElement.querySelectorAll('.variant-switcher button').forEach(arrowButton => { arrowButton.disabled = locked || arrowButton.dataset.edge === 'true'; });
+    if (!canChangeLastTurn() || locked) return;
+
+    const busy = !modelReady;
+    const lastUserMessage = lastMessageElement('from-user');
+    for (const userElement of messagesElement.querySelectorAll('.message.from-user')) {
+        if (!canEditMessage(userElement) || userElement.querySelector('.inline-editor')) continue;
+        // EDIT goes on the arrows' line when there is one; on earlier messages it only shows on hover, like other chat apps.
+        const hoverClass = userElement === lastUserMessage ? '' : ' hover-only';
+        const switcherElement = userElement.querySelector('.variant-switcher');
+        const editRow = switcherElement || addElement(userElement.querySelector('.message-body'), 'div', 'turn-actions' + hoverClass);
+        const editButton = addElement(editRow, 'button', 'turn-action' + (switcherElement ? ' switcher-edit' + hoverClass : ''), '✎ EDIT');
+        editButton.type = 'button';
+        editButton.disabled = busy;
+        editButton.title = 'Edit this message and get a new reply. The old version is kept: switch with ◀ ▶.';
+        editButton.addEventListener('click', () => startInlineEdit(userElement));
+    }
 
     const lastUserElement = lastMessageElement('from-user');
     const lastClosureElement = lastMessageElement('from-closure');
-    const busy = !modelReady;
-
-    const editRow = addElement(lastUserElement.querySelector('.message-body'), 'div', 'turn-actions');
-    const editButton = addElement(editRow, 'button', 'turn-action', '✎ EDIT');
-    editButton.type = 'button';
-    editButton.title = 'Edit your last message and get a new reply (↑ in an empty box)';
-    editButton.addEventListener('click', startEditingLastMessage);
-
-    if (lastClosureElement && lastClosureElement.compareDocumentPosition(lastUserElement) & Node.DOCUMENT_POSITION_PRECEDING) {
+    // A reply the core never kept (it failed) has RETRY instead.
+    if (lastClosureElement && lastUserElement.keptOnCore && lastClosureElement.compareDocumentPosition(lastUserElement) & Node.DOCUMENT_POSITION_PRECEDING) {
         const regenerateRow = addElement(lastClosureElement.querySelector('.message-body'), 'div', 'turn-actions');
         const regenerateButton = addElement(regenerateRow, 'button', 'turn-action', '↻ REGENERATE');
         regenerateButton.type = 'button';
         regenerateButton.disabled = busy;
-        regenerateButton.title = 'Throw this reply away and ask again';
+        regenerateButton.title = 'Ask again. This reply is kept as another version: switch with ◀ ▶ on your message.';
         regenerateButton.addEventListener('click', () => regenerateLastTurn(null));
     }
 }
 
+// ↑ in the empty box: edit the last message in place.
 function startEditingLastMessage() {
     if (!canChangeLastTurn() || activeTurnController || compactionInProgress) return;
-    const lastUserElement = lastMessageElement('from-user');
-    editingLastMessage = true;
-    editBanner.hidden = false;
-    messageInput.value = lastUserElement.messageText || '';
-    resizeMessageInput();
-    messageInput.focus();
-    messageInput.setSelectionRange(messageInput.value.length, messageInput.value.length);
-    updateFormState();
+    startInlineEdit(lastMessageElement('from-user'));
+}
+
+// The message's text becomes a box with SEND / CANCEL. Ctrl+Enter or Enter sends, Esc cancels.
+function startInlineEdit(userElement) {
+    if (!canEditMessage(userElement) || activeTurnController || compactionInProgress) return;
+    messagesElement.querySelectorAll('.inline-editor').forEach(openEditor => openEditor.cancelEdit());
+    const bodyElement = userElement.querySelector('.message-body');
+    const textElement = bodyElement.querySelector('.text.user');
+    const editorElement = textElement ? createElementBefore(textElement, 'div', 'inline-editor') : addElement(bodyElement, 'div', 'inline-editor');
+    if (textElement) textElement.hidden = true;
+    bodyElement.querySelectorAll('.turn-actions, .switcher-edit').forEach(actionElement => actionElement.remove());
+    const editorInput = addElement(editorElement, 'textarea', 'inline-editor-input');
+    editorInput.value = userElement.messageText || '';
+    editorInput.rows = 1;
+    const editorButtons = addElement(editorElement, 'div', 'inline-editor-buttons');
+    const hintElement = addElement(editorButtons, 'span', 'inline-editor-hint mono', 'Enter sends · Esc cancels · the old version is kept');
+    hintElement.title = 'Everything after this message is replaced by the new reply; switch back with ◀ ▶';
+    const cancelButton = addElement(editorButtons, 'button', 'turn-action', 'CANCEL');
+    cancelButton.type = 'button';
+    const saveButton = addElement(editorButtons, 'button', 'turn-action send-edit', 'SEND');
+    saveButton.type = 'button';
+
+    function fitEditor() {
+        editorInput.style.height = 'auto';
+        editorInput.style.height = Math.min(editorInput.scrollHeight + 2, 400) + 'px';
+    }
+    function cancelEdit() {
+        editorElement.remove();
+        if (textElement) textElement.hidden = false;
+        refreshTurnActions();
+    }
+    function saveEdit() {
+        const editedText = editorInput.value.trim();
+        if (!editedText || activeTurnController || compactionInProgress || !modelReady) return;
+        editorElement.remove();
+        if (textElement) textElement.hidden = false;
+        resendEditedMessage(userElement, editedText);
+    }
+    editorElement.cancelEdit = cancelEdit;
+    cancelButton.addEventListener('click', cancelEdit);
+    saveButton.addEventListener('click', saveEdit);
+    editorInput.addEventListener('input', fitEditor);
+    editorInput.addEventListener('keydown', keyEvent => {
+        if (keyEvent.key === 'Escape') {
+            keyEvent.preventDefault();
+            keyEvent.stopPropagation();
+            cancelEdit();
+        } else if (keyEvent.key === 'Enter' && !keyEvent.shiftKey && !keyEvent.isComposing) {
+            keyEvent.preventDefault();
+            saveEdit();
+        }
+    });
+    fitEditor();
+    editorInput.focus();
+    editorInput.setSelectionRange(editorInput.value.length, editorInput.value.length);
+}
+
+// Sends an edited message as a new version of it: the page drops it and everything after, the core stashes the old
+// version and runs the new one. The last message goes through regenerateLastTurn (which also handles one the core never kept).
+function resendEditedMessage(userElement, editedText) {
+    if (userElement === lastMessageElement('from-user')) {
+        regenerateLastTurn(editedText);
+        return;
+    }
+    const attachments = userElement.attachments;
+    const editIndex = userElement.coreIndex;
+    while (userElement.nextSibling) userElement.nextSibling.remove();
+    userElement.remove();
+    sendMessage(editedText, attachments, { regenerate: true, editedText, editIndex });
 }
 
 function stopEditingLastMessage(clearInput) {
@@ -624,8 +993,8 @@ function stopEditingLastMessage(clearInput) {
     updateFormState();
 }
 
-// Removes the last turn from the page and asks the core to run it again; with editedText, it's an edit.
-// A stopped or failed turn was never kept on the core, so there's nothing to replace there: it goes out as a new message.
+// Removes the last turn from the page and asks the core to run it again as a new version; with editedText, it's an edit.
+// A failed turn was never kept on the core, so there's nothing to replace there: it goes out as a new message.
 function regenerateLastTurn(editedText) {
     if (!canChangeLastTurn() || activeTurnController || compactionInProgress || !modelReady) return;
     const lastUserElement = lastMessageElement('from-user');
@@ -635,6 +1004,47 @@ function regenerateLastTurn(editedText) {
     while (lastUserElement.nextSibling) lastUserElement.nextSibling.remove();
     lastUserElement.remove();
     sendMessage(messageText, attachments, replacesCoreTurn ? { regenerate: true, editedText } : undefined);
+}
+
+// ◀ 2/3 ▶ under a message with more than one version. Switching shows that version and everything that followed it.
+function addVariantSwitcher(userElement, conversationId, messageIndex, activeVariant, variantCount) {
+    if (variantCount < 2) return;
+    const switcherElement = addElement(userElement.querySelector('.message-body'), 'div', 'variant-switcher mono');
+    const previousButton = addElement(switcherElement, 'button', null, '◀');
+    previousButton.type = 'button';
+    previousButton.title = 'Previous version';
+    addElement(switcherElement, 'span', 'variant-count', (activeVariant + 1) + ' / ' + variantCount);
+    const nextButton = addElement(switcherElement, 'button', null, '▶');
+    nextButton.type = 'button';
+    nextButton.title = 'Next version';
+    previousButton.dataset.edge = String(activeVariant === 0);
+    nextButton.dataset.edge = String(activeVariant === variantCount - 1);
+    previousButton.disabled = activeVariant === 0;
+    nextButton.disabled = activeVariant === variantCount - 1;
+    previousButton.addEventListener('click', () => switchVariant(conversationId, messageIndex, activeVariant - 1, userElement));
+    nextButton.addEventListener('click', () => switchVariant(conversationId, messageIndex, activeVariant + 1, userElement));
+}
+
+async function switchVariant(conversationId, messageIndex, variantIndex, userElement) {
+    if (activeTurnController || compactionInProgress) return;
+    // Keep the switched message where it is on screen, instead of jumping to the end of the chat.
+    const offsetFromTop = userElement.getBoundingClientRect().top;
+    try {
+        const response = await fetch('/chats/' + encodeURIComponent(conversationId) + '/messages/' + messageIndex + '/variant', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ variant: variantIndex }),
+        });
+        if (!response.ok) throw new Error(await readErrorText(response));
+    } catch (switchError) {
+        await showNotice("COULDN'T SWITCH", switchError.message);
+        return;
+    }
+    if (conversationId !== currentConversationId) return;
+    await loadConversation(conversationId, { keepScroll: true });
+    const switchedElement = [...messagesElement.querySelectorAll('.message.from-user')].find(element => element.coreIndex === messageIndex);
+    if (switchedElement) window.scrollBy(0, switchedElement.getBoundingClientRect().top - offsetFromTop);
+    refreshChatList();
 }
 
 // ---------- context and readouts ----------
@@ -769,6 +1179,13 @@ async function refreshChatList() {
         addElement(chatEntry, 'span', 'chat-title', chatEntry.chatTitle);
         addElement(chatEntry, 'span', 'chat-meta', chatSummary.messageCount + ' msg · ' + formatWhen(chatSummary.updatedAt) + (chatSummary.compacted ? ' · compacted' : ''));
 
+        const exportLink = addElement(chatEntry, 'a', 'chat-delete chat-export', '⤓');
+        exportLink.href = '/chats/' + encodeURIComponent(chatSummary.id) + '/export';
+        exportLink.download = '';
+        exportLink.title = 'Download this chat as Markdown';
+        exportLink.setAttribute('aria-label', 'Download ' + chatEntry.chatTitle + ' as Markdown');
+        exportLink.addEventListener('click', clickEvent => clickEvent.stopPropagation());
+
         const deleteButton = addElement(chatEntry, 'button', 'chat-delete', '×');
         deleteButton.type = 'button';
         deleteButton.title = 'Delete this chat';
@@ -856,8 +1273,10 @@ async function deleteChat(chatSummary) {
 
 function startNewChat() {
     if (activeTurnController || compactionInProgress) return;
+    closeSidePanel();
     storeConversationId(null);
     stopEditingLastMessage(false);
+    restoreDraft();
     reviewPickedForNewChat = false;
     showReviewSetting(reviewDefault);
     autoApprovePickedForNewChat = false;
@@ -901,6 +1320,8 @@ function buildConversationView(conversationView) {
             const userMessage = createUserMessage(newMessagesContainer, displayMessage.text, displayMessage.attachments, displayMessage.sentAt, isSummarized);
             addPinButton(userMessage.messageElement, conversationView.id, displayMessage.index, displayMessage.pinned);
             userMessage.messageElement.keptOnCore = true;
+            userMessage.messageElement.coreIndex = displayMessage.index;
+            if (!isSummarized) addVariantSwitcher(userMessage.messageElement, conversationView.id, displayMessage.index, displayMessage.activeVariant || 0, displayMessage.variantCount || 0);
             closureMessage = null;
             continue;
         }
@@ -950,7 +1371,10 @@ function buildConversationView(conversationView) {
     return { newMessagesContainer, lastStatistics };
 }
 
-async function loadConversation(conversationId) {
+// options.keepScroll leaves the page where it is (switching versions, redrawing after an edit);
+// otherwise the chat opens where it was last left, or at the end.
+async function loadConversation(conversationId, options) {
+    const keptScrollY = window.scrollY;
     const conversationView = await fetchConversationView(conversationId);
     if (!conversationView) {
         storeConversationId(null);
@@ -971,7 +1395,12 @@ async function loadConversation(conversationId) {
     showContext(conversationView.contextTokens, conversationView.contextLimit, conversationView.contextSplit);
     showReplyStatistics(lastStatistics);
     refreshTurnActions();
-    scrollToBottom();
+    if (options && options.keepScroll) {
+        window.scrollTo(0, keptScrollY);
+        updateJumpButton();
+    } else {
+        restoreScrollPosition(conversationId);
+    }
     if (!activeTurnController) watchRunningTurn(conversationId);
 }
 
@@ -1042,8 +1471,10 @@ async function openConversation(conversationId) {
         activeTurnController = null;
     }
     if (activeTurnController || compactionInProgress) return;
+    closeSidePanel();
     stopEditingLastMessage(true);
     storeConversationId(conversationId);
+    restoreDraft();
     closeDrawers();
     await loadConversation(conversationId);
     refreshChatList();
@@ -1177,6 +1608,16 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ---------- sending a message ----------
+
+function addRetryButton(statusLine, retryTurn) {
+    const retryButton = document.createElement('button');
+    retryButton.className = 'turn-action retry-button';
+    retryButton.textContent = '↻ RETRY';
+    statusLine.after(retryButton);
+    retryButton.type = 'button';
+    retryButton.title = 'Send this message again';
+    retryButton.addEventListener('click', retryTurn);
+}
 
 async function sendMessage(messageText, attachmentsToSend, options) {
     const regenerate = options && options.regenerate;
@@ -1334,6 +1775,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 for (const artifact of parseArtifacts(chatEvent.result)) {
                     closureMessage.openToolMarker = null;
                     addArtifactCard(closureMessage, artifact, statusLine);
+                    showNewArtifact(artifact);
                 }
                 addTurnTool(chatEvent.toolName);
                 const memoryChange = parseMemoryChange(chatEvent.toolName, chatEvent.result);
@@ -1355,6 +1797,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 if (answer) renderAnswer(answer);
                 addPinButton(userMessage.messageElement, turnConversationId, chatEvent.userMessageIndex, false);
                 userMessage.messageElement.keptOnCore = true;
+                userMessage.messageElement.coreIndex = chatEvent.userMessageIndex;
                 if (answer && answer.rawText.trim()) addPinButton(closureMessage.messageElement, turnConversationId, chatEvent.replyMessageIndex, false);
                 if (isCurrentChat) {
                     showContext(chatEvent.contextTokens, chatEvent.contextLimit, chatEvent.contextSplit);
@@ -1400,6 +1843,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
                 conversationId: currentConversationId,
                 attachmentIds: regenerate ? [] : attachmentIds,
                 regenerate: Boolean(regenerate),
+                editIndex: regenerate && Number.isInteger(options.editIndex) ? options.editIndex : null,
             }),
             signal: turnController.signal,
         });
@@ -1422,6 +1866,7 @@ async function sendMessage(messageText, attachmentsToSend, options) {
     } catch (requestError) {
         if (!answerFinished) {
             const wasStopped = requestError.name === 'AbortError';
+            turnFailed = turnFailed || !wasStopped;
             statusLine.hidden = false;
             statusLine.className = wasStopped ? 'status stopped' : 'status error';
             statusLine.textContent = wasStopped ? 'stopped' : requestError.message;
@@ -1444,6 +1889,22 @@ async function sendMessage(messageText, attachmentsToSend, options) {
         if (!turnFailed) await new Promise(resolve => setTimeout(resolve, 1000));
         await loadConversation(currentConversationId);
         return;
+    }
+
+    // A new version finished: redraw from the core so the message gets its ◀ n/n ▶ arrows.
+    if (regenerate && answerFinished && turnConversationId === currentConversationId && !activeTurnController) {
+        await loadConversation(currentConversationId, { keepScroll: true });
+        return;
+    }
+
+    // A message that failed (not one that was stopped) gets RETRY. The core didn't keep it, so it simply goes out again.
+    if (turnFailed && !regenerate && !watch && turnConversationId === currentConversationId && !userMessage.messageElement.keptOnCore) {
+        addRetryButton(statusLine, () => {
+            if (activeTurnController || compactionInProgress || !modelReady) return;
+            closureMessage.messageElement.remove();
+            userMessage.messageElement.remove();
+            sendMessage(messageText, attachmentsToSend, null);
+        });
     }
 
     if (compactedDuringTurn && turnConversationId === currentConversationId) {
@@ -1488,12 +1949,14 @@ messageForm.addEventListener('submit', submitEvent => {
     if (!messageText && readyAttachments.length === 0) return;
     messageInput.value = '';
     resizeMessageInput();
+    clearDraft();
     pendingAttachments = [];
     renderPendingAttachments();
     sendMessage(messageText, readyAttachments, null);
 });
 
 messageInput.addEventListener('input', resizeMessageInput);
+messageInput.addEventListener('input', saveDraft);
 
 messageInput.addEventListener('keydown', keyEvent => {
     if (keyEvent.key === 'Enter' && !keyEvent.shiftKey) {
@@ -1528,7 +1991,7 @@ document.addEventListener('keydown', keyEvent => {
         if (closeFileViewer()) return;
         if (activeTurnController) stopActiveTurn();
         else if (editingLastMessage) stopEditingLastMessage(true);
-        else closeDrawers();
+        else if (!closeSidePanel()) closeDrawers();
     }
     if (keyEvent.ctrlKey && keyEvent.shiftKey && keyEvent.key.toLowerCase() === 'o') {
         keyEvent.preventDefault();
@@ -1639,6 +2102,7 @@ stopButton.addEventListener('click', stopActiveTurn);
 document.getElementById('cancelEditButton').addEventListener('click', () => stopEditingLastMessage(true));
 jumpButton.addEventListener('click', scrollToBottom);
 window.addEventListener('scroll', updateJumpButton, { passive: true });
+window.addEventListener('scroll', rememberScrollPosition, { passive: true });
 
 attachButton.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', () => {
@@ -1694,4 +2158,7 @@ updateFormState();
 const firstModelPoll = startModelStatusPolling(modelStatus => showModelStatus(modelStatus.state, modelStatus.detail, modelStatus.tokensPerSecond));
 refreshChatList();
 if (readStorage(startMessageStorageKey)) sendStartMessageFromHome(firstModelPoll);
-else if (currentConversationId) loadConversation(currentConversationId);
+else {
+    restoreDraft();
+    if (currentConversationId) loadConversation(currentConversationId);
+}

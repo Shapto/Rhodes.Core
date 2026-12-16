@@ -29,6 +29,8 @@ It isn't a standalone app. It's the core of a larger local setup: the RhodesIsla
 - **Auto-approve** (per chat): tools run without approval cards, for overnight work. Jobs and goals started from that chat inherit it.
 - **TALK TO switch**: a chat can talk to Closure (A, laptop) or Closure B (haven).
 - `ask_shapto` shows a question card with preset options and a free-text box instead of guessing.
+- **Versions**: any of Shapto's messages can be edited in place, and regenerating keeps the old reply. Each keeps its old version, switched with ◀ 2/3 ▶ under the message (`forks_json` per chat, see `ConversationBranching`). Only the shown version goes to the model; versions inside the compacted part are dropped.
+- **Chat page**: COPY on every reply (as Markdown), RETRY on a failed message, maths with KaTeX (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`), Mermaid diagrams from ```` ```mermaid ```` blocks (loaded on first use), unsent text and scroll position kept per chat (browser storage), and ⤓ in the chat list to download a chat as Markdown (`GET /chats/{id}/export`).
 
 ## Engines and models
 

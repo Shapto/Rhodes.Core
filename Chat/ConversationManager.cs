@@ -2,7 +2,11 @@
 
 namespace Rhodes.Core.Chat;
 
-public sealed record DisplayMessage(int Index, string Role, string Text, string? Reasoning, string? ToolName, JsonNode? Attachments, string? SentAt, JsonNode? Statistics, JsonNode? Questions, bool Pinned, string? AnsweredBy = null);
+/// <summary>
+/// One message as a page shows it. VariantCount and ActiveVariant are set on Shapto's messages that have more than one
+/// version (edited, or the reply regenerated), for the ◀ 2/3 ▶ arrows; 0 otherwise.
+/// </summary>
+public sealed record DisplayMessage(int Index, string Role, string Text, string? Reasoning, string? ToolName, JsonNode? Attachments, string? SentAt, JsonNode? Statistics, JsonNode? Questions, bool Pinned, string? AnsweredBy = null, int VariantCount = 0, int ActiveVariant = 0);
 public sealed record ConversationView(string Id, string Title, string Summary, int SummaryCoversThrough, int? ContextTokens, int ContextLimit, ContextSplit? ContextSplit, IReadOnlyList<DisplayMessage> Messages, string? ReviewMode = null, bool AutoApprove = false, string TalkTo = Conversation.TalkToA);
 
 /// <summary>
@@ -105,10 +109,80 @@ public sealed class ConversationManager
                 message["rhodes_statistics"]?.DeepClone(),
                 message["rhodes_questions"]?.DeepClone(),
                 message["rhodes_pinned"] is JsonValue pinnedValue && pinnedValue.TryGetValue<bool>(out var isPinned) && isPinned,
-                GetString(message["rhodes_answered_by"])))
+                GetString(message["rhodes_answered_by"]),
+                conversation.Forks.TryGetValue(index, out var fork) ? fork.Variants.Count : 0,
+                conversation.Forks.TryGetValue(index, out var shownFork) ? shownFork.ActiveVariant : 0))
             .Where(displayMessage => displayMessage.Text.Length > 0 || displayMessage.Reasoning is not null || displayMessage.Attachments is JsonArray { Count: > 0 } || displayMessage.Questions is not null)
             .ToList();
         return new ConversationView(conversation.Id, conversation.Title, conversation.Summary, conversation.SummaryCoversThrough, conversation.LastContextTokens, contextLimit, EstimateContextSplit(conversation), displayMessages, conversation.ReviewMode, conversation.AutoApprove, conversation.TalkTo);
+    }
+
+    /// <summary>
+    /// The chat as a Markdown file: the title, the summary of the compacted part, then each message under a heading with its
+    /// time. Her replies keep their Markdown; tool steps become one line each, thinking is left out. Only the shown versions.
+    /// </summary>
+    public static string BuildMarkdown(Conversation conversation)
+    {
+        var builder = new System.Text.StringBuilder();
+        builder.Append("# ").Append(string.IsNullOrWhiteSpace(conversation.Title) ? "Untitled chat" : conversation.Title).Append("\n\n");
+        builder.Append("*Exported from Rhodes on ").Append(DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)).Append(".*\n\n");
+        if (!string.IsNullOrWhiteSpace(conversation.Summary))
+        {
+            builder.Append("## Summary of the earlier part\n\n").Append(conversation.Summary.Trim()).Append("\n\n");
+        }
+
+        string? lastSpeaker = null;
+        foreach (var (message, index) in conversation.Messages.Select((message, index) => (message, index)))
+        {
+            if (index < conversation.SummaryCoversThrough)
+            {
+                continue;
+            }
+
+            var role = GetString(message["role"]);
+            if (role == "user")
+            {
+                var sentAt = DateTimeOffset.TryParse(GetString(message["rhodes_sent_at"]), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var sentAtTime) ? " · " + sentAtTime.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) : "";
+                builder.Append("## Shapto").Append(sentAt).Append("\n\n");
+                builder.Append((GetString(message["rhodes_display_text"]) ?? GetString(message["content"]) ?? "").Trim()).Append("\n\n");
+                if (message["rhodes_attachments"] is JsonArray { Count: > 0 } attachmentChips)
+                {
+                    var fileNames = attachmentChips.Select(attachmentChip => GetString(attachmentChip?["fileName"])).OfType<string>();
+                    builder.Append("*Attached: ").Append(string.Join(", ", fileNames)).Append("*\n\n");
+                }
+
+                lastSpeaker = "user";
+            }
+            else if (role == "assistant")
+            {
+                var answerText = (GetString(message["content"]) ?? "").Trim();
+                if (answerText.Length == 0)
+                {
+                    continue;
+                }
+
+                if (lastSpeaker != "closure")
+                {
+                    var speaker = GetString(message["rhodes_answered_by"]) == "b" ? "Closure B" : "Closure";
+                    builder.Append("## ").Append(speaker).Append("\n\n");
+                    lastSpeaker = "closure";
+                }
+
+                builder.Append(answerText).Append("\n\n");
+            }
+            else if (role == "tool" && GetString(message["rhodes_tool_name"]) is { } toolName)
+            {
+                if (lastSpeaker != "closure")
+                {
+                    builder.Append("## Closure\n\n");
+                    lastSpeaker = "closure";
+                }
+
+                builder.Append("> *used `").Append(toolName).Append("`*\n\n");
+            }
+        }
+
+        return builder.ToString().TrimEnd() + "\n";
     }
 
     /// <summary>

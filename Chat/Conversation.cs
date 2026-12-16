@@ -51,6 +51,11 @@ public sealed class Conversation
 
     public List<JsonObject> Messages { get; } = [];
 
+    /// <summary>
+    /// The other versions of Shapto's messages on the shown path, by the message's index (see ConversationBranching).
+    /// </summary>
+    public Dictionary<int, MessageFork> Forks { get; set; } = [];
+
     public DateTimeOffset? LastUserMessageAt { get; set; }
 
     public SemaphoreSlim TurnLock { get; } = new(1, 1);
@@ -78,25 +83,17 @@ public sealed class Conversation
     public int LastMemoryCharacters { get; set; }
 }
 
-public sealed record ChatRequest(string Message, string? Client, string? Thinking, string? ConversationId, IReadOnlyList<string>? AttachmentIds, bool? Regenerate, string? Review = null, bool? AutoApprove = null, string? TalkTo = null);
+/// <summary>
+/// One message from a page or bot. Regenerate reruns one of Shapto's messages as a new version: EditIndex picks which
+/// (default: his last), and a non-empty Message replaces its text, which makes it an edit.
+/// </summary>
+public sealed record ChatRequest(string Message, string? Client, string? Thinking, string? ConversationId, IReadOnlyList<string>? AttachmentIds, bool? Regenerate, string? Review = null, bool? AutoApprove = null, string? TalkTo = null, int? EditIndex = null);
 
 public sealed record ReviewChoice(string Mode);
 
 public sealed record AutoApproveChoice(bool Enabled);
 
 public sealed record TalkToChoice(string TalkTo);
-
-/// <summary>
-/// What Shapto's last message said and which files it had, after the turn was removed to run it again,
-/// plus everything needed to put the turn back if the rerun doesn't finish.
-/// </summary>
-public sealed record RemovedTurn(
-    string MessageText,
-    IReadOnlyList<string> AttachmentIds,
-    int FirstRemovedIndex,
-    IReadOnlyList<JsonObject> RemovedMessages,
-    DateTimeOffset? LastUserMessageAtBefore,
-    int MemoryPassThroughBefore);
 
 /// <summary>
 /// Numbers for one finished turn: the last model call's prompt and cache, everything generated across all calls.

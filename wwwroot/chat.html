@@ -6,6 +6,7 @@
     <title>Closure · Rhodes</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="lib/katex/katex.min.css">
     <link rel="stylesheet" href="rhodes.css">
     <link rel="stylesheet" href="questions.css">
     <link rel="stylesheet" href="background.css">
@@ -104,6 +105,8 @@
             </section>
         </main>
 
+        <aside class="side-panel" id="sidePanel" aria-label="Viewer"></aside>
+
         <aside class="readouts" id="readouts" aria-label="Readouts">
             <section class="readout-section">
                 <div class="readout-heading label">MODULES <button type="button" class="readout-close" id="readoutsClose" aria-label="Close readouts">×</button></div>
@@ -168,6 +171,7 @@
     <script src="lib/purify.min.js"></script>
     <script src="lib/highlight.min.js"></script>
     <script src="lib/highlight-powershell.min.js"></script>
+    <script src="lib/katex/katex.min.js"></script>
     <script src="rhodes-common.js"></script>
     <script src="questions.js"></script>
     <script src="rhodes.js"></script>

@@ -9,7 +9,6 @@ using Rhodes.Core.Web;
 using Rhodes.Core.Workspace;
 using System.Reflection.PortableExecutable;
 using System.Text.Json;
-using Rhodes.Core.ArtifactPages;
 using Rhodes.Core.Heartbeat;
 using Rhodes.Core.Triggers;
 
@@ -89,10 +88,10 @@ builder.Services.AddSingleton<ICoreTool, DecompileTool>();
 builder.Services.AddSingleton<ICoreTool, CreateZipTool>();
 builder.Services.AddSingleton<ICoreTool, SendFilesTool>();
 // Artifacts: pages and pictures she makes for Shapto (Data/artifacts), opened from a card in the chat and run sandboxed.
-builder.Services.AddSingleton(new ArtifactStore(Path.Combine(dataFolder, "artifacts")));
-builder.Services.AddSingleton<ICoreTool, CreateArtifactTool>();
-builder.Services.AddSingleton<ICoreTool, EditArtifactTool>();
-builder.Services.AddSingleton<ICoreTool, ReadArtifactTool>();
+builder.Services.AddSingleton(new Rhodes.Core.ArtifactPages.ArtifactStore(Path.Combine(dataFolder, "artifacts")));
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.ArtifactPages.CreateArtifactTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.ArtifactPages.EditArtifactTool>();
+builder.Services.AddSingleton<ICoreTool, Rhodes.Core.ArtifactPages.ReadArtifactTool>();
 // Attached videos can be big: up to 1 GB through the upload form (UploadStore checks the real limits per kind).
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(formOptions => formOptions.MultipartBodyLengthLimit = 1100L * 1024 * 1024);
 // Closure B: his character is Data/closure-b.md (read fresh every job), his loop is WorkerRunner. Little Handy is B used
@@ -231,6 +230,7 @@ builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequired
 var conversationStore = new ConversationStore(Path.Combine(Path.GetDirectoryName(databasePath)!, "rhodes.db"));
 builder.Services.AddSingleton(conversationStore);
 builder.Services.AddSingleton<ConversationManager>();
+builder.Services.AddSingleton<ConversationBranching>();
 builder.Services.AddHostedService<MemoryBackupService>();
 
 builder.Services.AddSingleton(serviceProvider => new ChatLoop(
@@ -375,7 +375,7 @@ app.MapGet("/", () => Results.Redirect("/home.html"));
 app.MapGet("/status", (ModelStatusMonitor modelStatusMonitor) => modelStatusMonitor.Current);
 Rhodes.Core.SystemControl.SystemEndpoints.Map(app);
 Rhodes.Core.Files.FileEndpoints.Map(app);
-ArtifactEndpoints.Map(app);
+Rhodes.Core.ArtifactPages.ArtifactEndpoints.Map(app);
 Rhodes.Core.Scratch.ScratchEndpoints.Map(app);
 // OpenAI-compatible /v1 for IDEs (Rider, Visual Studio, VS Code): base URL http://<laptop>:<port>/v1, API key = access token.
 Rhodes.Core.Chat.OpenAiEndpoints.Map(app, dataFolder);
@@ -558,7 +558,7 @@ app.MapPost("/chat", async (ChatRequest chatRequest, ChatLoop chatLoop, Conversa
     return Results.Ok(new { conversationId = conversation.Id, turnResult });
 });
 
-app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelManager, ChatLoop chatLoop, ConversationManager conversationManager, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, RunningTurns runningTurns, IHostApplicationLifetime applicationLifetime, HttpContext httpContext, CancellationToken cancellationToken) =>
+app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelManager, ChatLoop chatLoop, ConversationManager conversationManager, ConversationBranching conversationBranching, ConversationCompactor conversationCompactor, ModelStatusMonitor modelStatusMonitor, ActivityTracker activityTracker, RunningTurns runningTurns, IHostApplicationLifetime applicationLifetime, HttpContext httpContext, CancellationToken cancellationToken) =>
 {
     using var chatActivity = activityTracker.BeginChat();
     httpContext.Response.ContentType = "text/event-stream";
@@ -610,7 +610,7 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
     loggedTurn = runningTurn;
     var turnToken = runningTurn.Token;
     await SendAsync(new { type = "conversation", text = conversation.Id });
-    RemovedTurn? removedTurn = null;
+    NewVariant? newVariant = null;
     var turnFinished = false;
     try
     {
@@ -618,16 +618,18 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
         var attachmentIds = chatRequest.AttachmentIds ?? [];
         if (chatRequest.Regenerate == true)
         {
-            // Regenerate reruns Shapto's last message; with new text, it's an edit of that message.
-            removedTurn = await chatLoop.RemoveLastTurnAsync(conversation, turnToken);
-            if (removedTurn is null)
+            // Regenerate reruns one of Shapto's messages (his last unless EditIndex says otherwise) as a new version;
+            // with new text, it's an edit of that message. The old version is kept for the page's ◀ ▶ arrows.
+            var editIndex = chatRequest.EditIndex ?? ConversationBranching.FindLastUserIndex(conversation);
+            if (ConversationBranching.DescribeWhyNotEditable(conversation, editIndex) is { } editProblem)
             {
-                await SendAsync(new { type = "error", text = "There's no reply to regenerate in this chat." });
+                await SendAsync(new { type = "error", text = editIndex < 0 ? "There's no reply to regenerate in this chat." : editProblem });
                 return;
             }
 
-            messageText = string.IsNullOrWhiteSpace(chatRequest.Message) ? removedTurn.MessageText : chatRequest.Message;
-            attachmentIds = removedTurn.AttachmentIds;
+            newVariant = await conversationBranching.BeginVariantAsync(conversation, editIndex, turnToken);
+            messageText = string.IsNullOrWhiteSpace(chatRequest.Message) ? newVariant.MessageText : chatRequest.Message;
+            attachmentIds = newVariant.AttachmentIds;
         }
 
         // Compaction normally runs after a reply; this catches a chat that grew past the limit in a turn that failed.
@@ -638,7 +640,7 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
 
         var userMessageIndex = conversation.Messages.Count;
         runningTurn.StartIndex = userMessageIndex;
-        var turnResult = await chatLoop.RunTurnAsync(conversation, messageText, attachmentIds, chatRequest.Client ?? "test page", chatRequest.Thinking ?? "auto", chatEvent => SendAsync(chatEvent), turnToken, keepPartialOnStop: removedTurn is null);
+        var turnResult = await chatLoop.RunTurnAsync(conversation, messageText, attachmentIds, chatRequest.Client ?? "test page", chatRequest.Thinking ?? "auto", chatEvent => SendAsync(chatEvent), turnToken, keepPartialOnStop: newVariant is null);
         turnFinished = true;
         await SendAsync(new { type = "done", text = $"{turnResult.ElapsedSeconds:F1} s", userMessageIndex, replyMessageIndex = conversation.Messages.Count - 1, contextTokens = conversation.LastContextTokens, contextLimit = modelManager.ContextTokens, contextSplit = ConversationManager.EstimateContextSplit(conversation), statistics = turnResult.Statistics, sentAt = DateTimeOffset.Now });
 
@@ -660,10 +662,10 @@ app.MapPost("/chat/stream", async (ChatRequest chatRequest, ModelManager modelMa
     }
     finally
     {
-        // A regenerate that failed or was stopped puts the old turn back instead of leaving the chat without it.
-        if (removedTurn is not null && !turnFinished)
+        // A new version that failed or was stopped is dropped and the one shown before comes back.
+        if (newVariant is not null && !turnFinished)
         {
-            await chatLoop.RestoreRemovedTurnAsync(conversation, removedTurn);
+            await conversationBranching.AbandonVariantAsync(conversation, newVariant);
         }
     }
 
@@ -857,6 +859,30 @@ app.MapGet("/chats/{conversationId}/compaction", (string conversationId, Convers
 // The context limit shown is the current model's (its ctx-size or ctx), the same number compaction plans with.
 app.MapGet("/chats/{conversationId}", (string conversationId, ConversationManager conversationManager, ModelManager modelManager) =>
     conversationManager.Get(conversationId) is { } conversation ? Results.Ok(ConversationManager.ToView(conversation, modelManager.ContextTokens)) : Results.NotFound());
+
+// The chat as a Markdown file, for the ⤓ button in the chat list.
+app.MapGet("/chats/{conversationId}/export", (string conversationId, ConversationManager conversationManager) =>
+{
+    if (conversationManager.Get(conversationId) is not { } conversation)
+    {
+        return Results.NotFound();
+    }
+
+    var invalidCharacters = Path.GetInvalidFileNameChars();
+    var safeTitle = new string((string.IsNullOrWhiteSpace(conversation.Title) ? "chat" : conversation.Title).Select(character => invalidCharacters.Contains(character) ? '_' : character).ToArray()).Trim();
+    return Results.File(System.Text.Encoding.UTF8.GetBytes(ConversationManager.BuildMarkdown(conversation)), "text/markdown; charset=utf-8", safeTitle + ".md");
+});
+
+// The ◀ 2/3 ▶ arrows on one of Shapto's messages: shows another version of it (and of everything after it).
+app.MapPost("/chats/{conversationId}/messages/{messageIndex:int}/variant", (string conversationId, int messageIndex, BranchChoice branchChoice, ConversationManager conversationManager, ConversationBranching conversationBranching, ModelManager modelManager) =>
+{
+    if (conversationManager.Get(conversationId) is not { } conversation)
+    {
+        return Results.NotFound();
+    }
+
+    return conversationBranching.SwitchVariant(conversation, messageIndex, branchChoice.Variant) is { } switchProblem ? Results.Conflict(switchProblem) : Results.Ok(ConversationManager.ToView(conversation, modelManager.ContextTokens));
+});
 
 app.MapGet("/memory/list", (string? type, string? search, string? sort, int? offset, int? limit, MemoryStore store) =>
 {
