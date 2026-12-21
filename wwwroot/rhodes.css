@@ -29,6 +29,17 @@
     display: none !important;
 }
 
+/* One focus ring everywhere, so keyboard use looks the same on every page (the dialog buttons already used this one). */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+    outline: 2px solid var(--accent-link);
+    outline-offset: 2px;
+}
+
 body {
     margin: 0;
     background: var(--ground);
@@ -1008,6 +1019,26 @@ details.worked {
             color: var(--warning);
         }
 
+/* The chip legend, so what happened to a file reads from its border: solid warning = too big to read yet, dashed
+   warning = this type is never readable here, accent = video stills or a searchable map, red = failed, pulsing = on
+   its way in. */
+        .attachment-chip.unreadable {
+            border-style: dashed;
+            border-color: #5a4a2a;
+        }
+
+            .attachment-chip.unreadable .file-size {
+                color: var(--warning);
+            }
+
+        .attachment-chip.video {
+            border-color: var(--accent-dim);
+        }
+
+            .attachment-chip.video .file-size {
+                color: var(--accent-link);
+            }
+
 .chip-remove {
     min-width: 22px;
     min-height: 22px;
@@ -1080,6 +1111,42 @@ form {
         border: 0;
         background: none;
         color: var(--accent-link);
+        font: inherit;
+        text-decoration: underline;
+        cursor: pointer;
+    }
+
+.stop-confirm {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    border: 1px solid var(--danger);
+    background: var(--chip);
+    font: 12px 'JetBrains Mono', monospace;
+    color: var(--text-body);
+}
+
+    .stop-confirm .stop-confirm-now {
+        margin-left: auto;
+        border: 1px solid var(--danger);
+        background: transparent;
+        color: var(--danger);
+        font: inherit;
+        letter-spacing: 0.1em;
+        padding: 3px 10px;
+        cursor: pointer;
+    }
+
+        .stop-confirm .stop-confirm-now:hover {
+            background: var(--danger);
+            color: var(--ground);
+        }
+
+    .stop-confirm .stop-confirm-cancel {
+        border: 0;
+        background: none;
+        color: var(--text-muted);
         font: inherit;
         text-decoration: underline;
         cursor: pointer;
@@ -1263,6 +1330,17 @@ textarea {
     font: 11px 'JetBrains Mono', monospace;
     color: var(--text-faint);
 }
+
+button.shortcut-hint {
+    border: 0;
+    background: none;
+    padding: 0;
+    cursor: pointer;
+}
+
+    button.shortcut-hint:hover {
+        color: var(--accent-link);
+    }
 
 /* ---------- context meter (footer and readouts) ---------- */
 
@@ -1640,9 +1718,18 @@ a.turn-action.artifact-link {
         }
 
 @media (max-width: 760px) {
-    .page-switch a {
-        padding: 0 8px;
+    /* Seven links no longer fit side by side: the nav scrolls, and each link snaps when it stops. */
+    .page-switch {
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scroll-snap-type: x proximity;
+        scrollbar-width: thin;
     }
+
+        .page-switch a {
+            padding: 0 8px;
+            scroll-snap-align: start;
+        }
 
     .model-chip {
         display: none;
@@ -1922,5 +2009,43 @@ a.turn-action.artifact-link {
     .turn-actions.hover-only,
     .switcher-edit.hover-only {
         opacity: 1;
+    }
+}
+
+/* ---------- keyboard shortcuts sheet (the "?" key or the composer's hint) ---------- */
+
+.shortcuts-dialog {
+    width: min(480px, 100%);
+}
+
+.shortcuts-list {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 8px 14px;
+    margin: 0;
+}
+
+    .shortcuts-list dt {
+        font: 12px 'JetBrains Mono', monospace;
+        color: var(--accent-link);
+        white-space: nowrap;
+    }
+
+    .shortcuts-list dd {
+        margin: 0;
+        font-size: 13px;
+        color: var(--text-body);
+    }
+
+/* ---------- reduced motion: nothing animates unless Shapto's system says it's allowed to ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
     }
 }

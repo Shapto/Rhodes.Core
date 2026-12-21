@@ -20,6 +20,9 @@ const modelBanner = document.getElementById('modelBanner');
 const editBanner = document.getElementById('editBanner');
 const compactionBar = document.getElementById('compactionBar');
 const compactionText = document.getElementById('compactionText');
+const stopConfirmBanner = document.getElementById('stopConfirmBanner');
+const stopConfirmButton = document.getElementById('stopConfirmButton');
+const stopConfirmCancelButton = document.getElementById('stopConfirmCancel');
 const pendingAttachmentsElement = document.getElementById('pendingAttachments');
 const drawerBackdrop = document.getElementById('drawerBackdrop');
 
@@ -186,6 +189,10 @@ const languageByExtension = {
 };
 const maximumHighlightedCharacters = 200000;
 let fileViewer = null;
+let stopArmed = false;
+let stopConfirmTimer = null;
+let shortcutsOverlayBackdrop = null;
+let shortcutsOverlayFocusBeforeOpen = null;
 
 function closeFileViewer() {
     if (!fileViewer) return false;
@@ -239,9 +246,27 @@ function isVideoAttachment(attachment) {
     return attachment.kind === 'video' || (attachment.mode || '').startsWith('video');
 }
 
+// A file of a type nothing here can read (a .webp the model can't load, a .dll): it's kept, but only the note of what it
+// is goes to Closure, never its contents.
+function isUnreadableAttachment(attachment) {
+    return attachment.kind === 'unreadable' || attachment.mode === 'file-unreadable';
+}
+
+// The extension of a name in caps ("WEBP" from "photo.webp"), or '' when there's none.
+function fileExtensionWord(fileName) {
+    const extensionMatch = /\.[A-Za-z0-9]+$/.exec((fileName || '').trim());
+    return extensionMatch ? extensionMatch[0].slice(1).toUpperCase() : '';
+}
+
+// The chip label for a file nothing here can read: its type when there's one, else just "UNREADABLE".
+function unreadableLabel(attachment) {
+    const extensionWord = fileExtensionWord(attachment.fileName);
+    return (extensionWord ? extensionWord + ' · ' : '') + 'UNREADABLE';
+}
+
 // The file name in a chip opens the file, when the core has it stored (it has an id). Images open in a new tab.
 function addFileName(chipElement, attachment) {
-    if (!attachment.id) return addElement(chipElement, 'span', 'file-name', attachment.fileName);
+    if (!attachment.id || isUnreadableAttachment(attachment)) return addElement(chipElement, 'span', 'file-name', attachment.fileName);
     const fileButton = addElement(chipElement, 'button', 'file-name file-open', attachment.fileName);
     fileButton.type = 'button';
     fileButton.title = 'Open ' + attachment.fileName;
@@ -412,14 +437,17 @@ function addAttachmentChips(parentElement, attachments) {
         // "indexed" = too big to read whole, so she searches it; older messages from before documents only say inline: false.
         const indexed = attachment.mode === 'indexed';
         const tooBig = attachment.inline === false && !indexed;
-        const chipElement = addElement(attachmentRow, 'span', 'attachment-chip static' + (indexed ? ' indexed' : tooBig ? ' too-big' : ''));
+        const unreadable = isUnreadableAttachment(attachment);
+        const chipElement = addElement(attachmentRow, 'span', 'attachment-chip static' + (indexed ? ' indexed' : unreadable ? ' unreadable' : isVideoAttachment(attachment) ? ' video' : tooBig ? ' too-big' : ''));
         addFileName(chipElement, attachment);
         const sizeText = attachment.estimatedTokens !== undefined ? formatTokens(attachment.estimatedTokens) + ' TOK' : '';
         const imageText = attachment.mode === 'image-unseen' ? 'IMAGE · NOT SEEN (NO VISION)' : 'IMAGE';
         const stillCount = (attachment.frameIds || []).length;
         const videoText = attachment.mode === 'video-unseen' ? 'VIDEO · DETAILS ONLY (NO VISION)' : 'VIDEO · ' + stillCount + ' STILLS · ' + sizeText;
-        const sizeElement = addElement(chipElement, 'span', 'file-size', isVideoAttachment(attachment) ? videoText : isImageAttachment(attachment) ? imageText : indexed ? sizeText + ' · SEARCHABLE' : tooBig ? sizeText + ' · TOO BIG TO READ YET' : sizeText);
+        const unreadableText = unreadableLabel(attachment);
+        const sizeElement = addElement(chipElement, 'span', 'file-size', isVideoAttachment(attachment) ? videoText : isImageAttachment(attachment) ? imageText : unreadable ? unreadableText : indexed ? sizeText + ' · SEARCHABLE' : tooBig ? sizeText + ' · TOO BIG TO READ YET' : sizeText);
         if (indexed) sizeElement.title = 'Too big to read whole: she got its map and the parts matching your message, and can search the rest.';
+        if (unreadable) sizeElement.title = 'A note of what this file is went to Closure in place of its contents — this type isn\'t readable here.';
     }
     return attachmentRow;
 }
@@ -1413,6 +1441,7 @@ function requestStop(conversationId) {
 
 function stopActiveTurn() {
     if (!activeTurnController) return;
+    disarmStopConfirmation();
     if (!activeTurnConversationId) {
         // The core hasn't said which chat this is yet (a brand-new chat); stop as soon as it does.
         stopRequestedEarly = true;
@@ -1420,6 +1449,66 @@ function stopActiveTurn() {
     }
     requestStop(activeTurnConversationId);
     activeTurnController.abort();
+}
+
+// The first Esc mid-turn asks first, so a stray key can't cut off a long reply; the second one — or the banner's STOP
+// NOW — stops it for real. The banner disarms itself after a few seconds so it never lingers over an idle composer.
+function armStopConfirmation() {
+    stopArmed = true;
+    stopConfirmBanner.hidden = false;
+    clearTimeout(stopConfirmTimer);
+    stopConfirmTimer = setTimeout(disarmStopConfirmation, 6000);
+}
+
+function disarmStopConfirmation() {
+    stopArmed = false;
+    stopConfirmBanner.hidden = true;
+    clearTimeout(stopConfirmTimer);
+    stopConfirmTimer = null;
+}
+
+// The keyboard shortcuts sheet ("?" or the composer's hint), built from the dialog pieces so it looks native.
+const keyboardShortcuts = [
+    ['Enter', 'send the message'],
+    ['Shift+Enter', 'a new line'],
+    ['↑', 'edit your last message, from an empty box'],
+    ['Esc', 'close the open viewer or panel · back out of an edit'],
+    ['Esc Esc', 'stop her mid-reply — the first Esc only asks'],
+    ['?', 'open this list'],
+];
+
+function openShortcutsOverlay() {
+    if (shortcutsOverlayBackdrop) return;
+    shortcutsOverlayFocusBeforeOpen = document.activeElement;
+    const overlayBackdrop = addElement(document.body, 'div', 'dialog-backdrop');
+    shortcutsOverlayBackdrop = overlayBackdrop;
+    const overlayPanel = addElement(overlayBackdrop, 'div', 'dialog cut shortcuts-dialog');
+    overlayPanel.setAttribute('role', 'dialog');
+    overlayPanel.setAttribute('aria-modal', 'true');
+    const titleElement = addElement(overlayPanel, 'div', 'dialog-title label', 'KEYBOARD');
+    titleElement.id = 'shortcutsTitle';
+    overlayPanel.setAttribute('aria-labelledby', 'shortcutsTitle');
+    const shortcutList = addElement(overlayPanel, 'dl', 'shortcuts-list');
+    for (const [keys, meaning] of keyboardShortcuts) {
+        addElement(shortcutList, 'dt', null, keys);
+        addElement(shortcutList, 'dd', null, meaning);
+    }
+    const buttonRow = addElement(overlayPanel, 'div', 'dialog-buttons');
+    const closeButton = addElement(buttonRow, 'button', 'dialog-button primary cut-small label', 'CLOSE');
+    closeButton.type = 'button';
+    closeButton.addEventListener('click', closeShortcutsOverlay);
+    overlayBackdrop.addEventListener('click', clickEvent => {
+        if (clickEvent.target === overlayBackdrop) closeShortcutsOverlay();
+    });
+    closeButton.focus();
+}
+
+function closeShortcutsOverlay() {
+    if (!shortcutsOverlayBackdrop) return;
+    shortcutsOverlayBackdrop.remove();
+    shortcutsOverlayBackdrop = null;
+    if (shortcutsOverlayFocusBeforeOpen && shortcutsOverlayFocusBeforeOpen.focus) shortcutsOverlayFocusBeforeOpen.focus();
+    shortcutsOverlayFocusBeforeOpen = null;
 }
 
 async function fetchTurnState(conversationId) {
@@ -1494,6 +1583,7 @@ function updateFormState() {
     sendButton.disabled = compactionInProgress || !modelReady || activeTurnController !== null || waitingForTurnConversationId !== null || uploadsRunning;
     sendButton.textContent = editingLastMessage ? 'RESEND' : 'SEND';
     stopButton.hidden = activeTurnController === null;
+    if (activeTurnController === null) disarmStopConfirmation();
     document.title = activeTurnController ? '● Closure is writing…' : unreadReply ? '✓ Closure replied' : baseDocumentTitle;
     refreshTurnActions();
 }
@@ -1545,7 +1635,7 @@ function renderPendingAttachments() {
     for (const attachment of pendingAttachments) {
         const chipElement = addElement(chipsFragment, 'span', 'attachment-chip ' + attachment.status);
         addFileName(chipElement, attachment);
-        const sizeTexts = { uploading: isVideoAttachment(attachment) || /\.(mp4|mkv|webm|mov|avi|m4v|flv|wmv|mpg|mpeg|ts)$/i.test(attachment.fileName || '') ? 'UPLOADING · TAKING STILLS…' : 'UPLOADING…', ready: isVideoAttachment(attachment) ? 'VIDEO · ' + formatTokens(attachment.estimatedTokens || 0) + ' TOK + STILLS' : isImageAttachment(attachment) ? 'IMAGE' : formatTokens(attachment.estimatedTokens || 0) + ' TOK', error: attachment.errorText };
+        const sizeTexts = { uploading: isVideoAttachment(attachment) || /\.(mp4|mkv|webm|mov|avi|m4v|flv|wmv|mpg|mpeg|ts)$/i.test(attachment.fileName || '') ? 'UPLOADING · TAKING STILLS…' : 'UPLOADING…', ready: isVideoAttachment(attachment) ? 'VIDEO · ' + formatTokens(attachment.estimatedTokens || 0) + ' TOK + STILLS' : isImageAttachment(attachment) ? 'IMAGE' : isUnreadableAttachment(attachment) ? unreadableLabel(attachment) : formatTokens(attachment.estimatedTokens || 0) + ' TOK', error: attachment.errorText };
         addElement(chipElement, 'span', 'file-size', sizeTexts[attachment.status]);
         const removeButton = addElement(chipElement, 'button', 'chip-remove', '×');
         removeButton.type = 'button';
@@ -1987,11 +2077,30 @@ messageInput.addEventListener('paste', pasteEvent => {
 
 document.addEventListener('keydown', keyEvent => {
     if (isDialogOpen()) return;
+    if (shortcutsOverlayBackdrop) {
+        // The sheet takes Esc and ? while it's open, and swallows everything else so it never fights what's behind it.
+        if (keyEvent.key === 'Escape' || keyEvent.key === '?') {
+            keyEvent.preventDefault();
+            closeShortcutsOverlay();
+        }
+        return;
+    }
     if (keyEvent.key === 'Escape') {
         if (closeFileViewer()) return;
-        if (activeTurnController) stopActiveTurn();
-        else if (editingLastMessage) stopEditingLastMessage(true);
+        if (activeTurnController) {
+            // First Esc asks, so a stray key can't cut off a reply mid-sentence; the second one stops it for real.
+            if (stopArmed) stopActiveTurn();
+            else armStopConfirmation();
+            return;
+        }
+        if (editingLastMessage) stopEditingLastMessage(true);
         else if (!closeSidePanel()) closeDrawers();
+    }
+    // "?" opens the shortcuts sheet, unless it was typed into an input box.
+    const isTypingTarget = keyEvent.target instanceof HTMLElement && keyEvent.target.matches('input, textarea, select, [contenteditable]');
+    if (keyEvent.key === '?' && !isTypingTarget) {
+        keyEvent.preventDefault();
+        openShortcutsOverlay();
     }
     if (keyEvent.ctrlKey && keyEvent.shiftKey && keyEvent.key.toLowerCase() === 'o') {
         keyEvent.preventDefault();
@@ -2098,6 +2207,10 @@ document.querySelectorAll('.think-option').forEach(optionButton => {
 });
 
 stopButton.addEventListener('click', stopActiveTurn);
+stopConfirmButton.addEventListener('click', stopActiveTurn);
+stopConfirmCancelButton.addEventListener('click', disarmStopConfirmation);
+const shortcutHintsButton = document.getElementById('shortcutHintsButton');
+if (shortcutHintsButton) shortcutHintsButton.addEventListener('click', openShortcutsOverlay);
 
 document.getElementById('cancelEditButton').addEventListener('click', () => stopEditingLastMessage(true));
 jumpButton.addEventListener('click', scrollToBottom);

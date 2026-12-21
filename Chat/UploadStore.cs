@@ -9,7 +9,8 @@ namespace Rhodes.Core.Chat;
 /// <summary>
 /// One stored attachment. Kind is "text" for anything read as text, "image" for a picture (MediaType says which format),
 /// "video" for a video: FrameIds are image uploads of stills from it, taken at FrameTimes (seconds), and its text
-/// (details and transcript) is what EstimatedTokens counts.
+/// (details and transcript) is what EstimatedTokens counts. "unreadable" is a file of a type nothing here can read:
+/// it's kept as it is, and its text is the note of what the file is (TextExtractor.DescribeUnreadableFile).
 /// </summary>
 public sealed record UploadRecord(string Id, string FileName, int Characters, int EstimatedTokens, DateTimeOffset UploadedAt, string Kind = UploadStore.TextKind, string? MediaType = null, IReadOnlyList<string>? FrameIds = null, IReadOnlyList<double>? FrameTimes = null);
 
@@ -20,10 +21,11 @@ public sealed class UploadRejectedException(string message) : Exception(message)
 
 /// <summary>
 /// Keeps files Shapto attaches in Data/uploads/{upload id}/: the original file plus a small upload.json.
-/// Anything TextExtractor can read is accepted (any text file, .html, .pdf, Office and OpenDocument files, .epub,
+/// Anything TextExtractor can read is accepted (any text file, .html, .pdf, Office and OpenDocument files, .epub, .jar,
 /// and .zip/.7z/.rar/.tar/.tar.gz/.gz archives of those), the same as the knowledge library;
 /// images (PNG, JPEG, GIF, BMP) are stored as images: whether she sees them depends on the model (LmStudio:Vision);
-/// videos are read with ffmpeg into stills (which a vision model sees) plus their details and, if set up, a transcript.
+/// videos are read with ffmpeg into stills (which a vision model sees) plus their details and, if set up, a transcript;
+/// a file of a type none of that reads is kept too, with a note of what the file is in place of its contents.
 /// </summary>
 public sealed partial class UploadStore
 {
@@ -31,6 +33,11 @@ public sealed partial class UploadStore
     public const string TextKind = "text";
     public const string ImageKind = "image";
     public const string VideoKind = "video";
+
+    /// <summary>
+    /// A file of a type nothing here can read: kept as it is, with TextExtractor's note of what the file is as its text.
+    /// </summary>
+    public const string UnreadableKind = "unreadable";
 
     /// <summary>
     /// How many stills an attached video gets. They're what a vision model sees of it, at about ImageTokenEstimate each.
@@ -61,6 +68,10 @@ public sealed partial class UploadStore
         [".bmp"] = "image/bmp",
     };
 
+    /// <summary>
+    /// Image formats that exist but can't be seen: the model's image loader can't read them, and their bytes can pass
+    /// for text, so they never get extracted — they only get the note of what they are.
+    /// </summary>
     private static readonly HashSet<string> UnsupportedImageExtensions = new(StringComparer.OrdinalIgnoreCase) { ".webp", ".heic", ".heif", ".avif", ".tif", ".tiff" };
     private static readonly JsonSerializerOptions MetadataJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -79,11 +90,6 @@ public sealed partial class UploadStore
         if (Media.VideoReader.IsVideo(fileName))
         {
             return await SaveVideoAsync(fileName, content, cancellationToken);
-        }
-
-        if (UnsupportedImageExtensions.Contains(extension))
-        {
-            throw new UploadRejectedException($"{fileName}: images have to be PNG, JPEG, GIF or BMP. Convert it to PNG first.");
         }
 
         if (content.CanSeek && content.Length > MaximumBytes)
@@ -111,19 +117,28 @@ public sealed partial class UploadStore
             return imageRecord;
         }
 
-        var text = TextExtractor.ExtractText(fileName, fileBytes);
-        if (text is null)
-        {
-            throw new UploadRejectedException($"Closure can't read {fileName} yet: she reads text files, web pages, PDFs that have text (not scans), Word, Excel and PowerPoint files (.docx, .xlsx, .pptx), OpenDocument files, .epub books, and .zip, .7z, .rar, .tar, .tar.gz or .gz archives of those.");
-        }
-
-        var record = new UploadRecord(Guid.NewGuid().ToString("N")[..12], fileName, text.Length, (int)Math.Ceiling(text.Length * TokensPerCharacter), DateTimeOffset.Now);
+        // A file of a type nothing reads — a WEBP image the model can't load, a DLL — is kept anyway: the note of what
+        // the file is goes in place of its contents, so the file isn't lost and Closure knows what she was given.
+        var text = UnsupportedImageExtensions.Contains(extension) ? null : TextExtractor.ExtractText(fileName, fileBytes);
+        var record = text is null
+            ? NewUnreadableRecord(fileName, fileBytes)
+            : new UploadRecord(Guid.NewGuid().ToString("N")[..12], fileName, text.Length, (int)Math.Ceiling(text.Length * TokensPerCharacter), DateTimeOffset.Now);
         await StoreAsync(record, fileBytes, cancellationToken);
         return record;
     }
 
     /// <summary>
-    /// Returns the upload and its text (empty for an image), or null if the id is malformed or nothing is stored under it.
+    /// The record for a file nothing can read: kept as it is, with the note of what the file is as its text.
+    /// </summary>
+    private static UploadRecord NewUnreadableRecord(string fileName, byte[] fileBytes)
+    {
+        var notice = TextExtractor.DescribeUnreadableFile(fileName, fileBytes);
+        return new UploadRecord(Guid.NewGuid().ToString("N")[..12], fileName, notice.Length, (int)Math.Ceiling(notice.Length * TokensPerCharacter), DateTimeOffset.Now, UnreadableKind);
+    }
+
+    /// <summary>
+    /// Returns the upload and its text (empty for an image, the note of what the file is for one that can't be read),
+    /// or null if the id is malformed or nothing is stored under it.
     /// </summary>
     public (UploadRecord Record, string Text)? Load(string uploadId)
     {
@@ -138,8 +153,22 @@ public sealed partial class UploadStore
             return null;
         }
 
-        var text = IsImage(upload.Record) ? "" : TextExtractor.ExtractText(upload.Record.FileName, upload.FileBytes) ?? "";
+        var text = IsImage(upload.Record) ? "" : LoadText(upload.Record, upload.FileBytes);
         return (upload.Record, text);
+    }
+
+    /// <summary>
+    /// An upload's text when it's read back: the note of what the file is for one that can't be read, its
+    /// re-extracted text otherwise (empty when even that fails).
+    /// </summary>
+    private static string LoadText(UploadRecord record, byte[] fileBytes)
+    {
+        if (record.Kind == UnreadableKind)
+        {
+            return TextExtractor.DescribeUnreadableFile(record.FileName, fileBytes);
+        }
+
+        return TextExtractor.ExtractText(record.FileName, fileBytes) ?? "";
     }
 
     /// <summary>

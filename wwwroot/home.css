@@ -69,6 +69,15 @@
     font-size: 13px;
     letter-spacing: 0.14em;
     color: var(--text-faint);
+    /* Stays pinned while a long panel scrolls past, so the title keeps saying what it is; the negative margins
+       span it to the panel's edges so nothing shows through behind it. */
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: -14px -16px 0;
+    padding: 14px 16px 0;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
 }
 
 .panel-heading-note {

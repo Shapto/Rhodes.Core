@@ -1,4 +1,4 @@
-using System.Formats.Tar;
+﻿using System.Formats.Tar;
 using System.IO.Compression;
 using System.Text;
 using System.Xml;
@@ -19,8 +19,9 @@ namespace Rhodes.Core.Documents;
 /// HTML is reduced to its readable text, PDFs to their text page by page, and the zipped-XML document formats to their content:
 /// Word (.docx), Excel (.xlsx, one tab-separated row per line), PowerPoint (.pptx, slide by slide), OpenDocument (.odt, .ods, .odp)
 /// and e-books (.epub, chapter by chapter). Headings, sheets, slides and chapters start with "# " so they split into sections.
-/// Archives (.zip, .7z, .rar, .tar, .tar.gz, .tgz, .gz) become one text: a list of what's inside, then every readable file
-/// under its own "=== file: path ===" line. Anything else gives null.
+/// Archives (.zip, .7z, .rar, .tar, .tar.gz, .tgz, .gz, and .jar, which is a zip) become one text: a list of what's inside,
+/// then every readable file under its own "=== file: path ===" line. Anything else gives null; DescribeUnreadableFile says
+/// what such a file is in words, which is what an unreadable chat attachment gets in place of its contents.
 /// </summary>
 public static class TextExtractor
 {
@@ -38,15 +39,87 @@ public static class TextExtractor
 
     private static readonly HashSet<string> BinaryExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tga", ".dds", ".psd", ".svgz", ".xcf", ".kra", ".tif", ".tiff", ".heic",
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".avif", ".ico", ".tga", ".dds", ".psd", ".svgz", ".xcf", ".kra", ".tif", ".tiff", ".heic",
         ".mp3", ".ogg", ".wav", ".flac", ".m4a", ".mp4", ".mkv", ".webm", ".avi", ".mov",
-        ".xz", ".bz2", ".jar", ".nupkg",
+        ".xz", ".bz2", ".nupkg",
         ".dll", ".exe", ".so", ".dylib", ".pdb", ".obj", ".o", ".a", ".lib", ".class", ".pyc", ".wasm",
         ".db", ".sqlite", ".db-wal", ".db-shm", ".bin", ".dat", ".pak", ".bundle", ".unity3d", ".assets",
         ".ttf", ".otf", ".woff", ".woff2", ".doc", ".xls", ".ppt", ".blend", ".fbx", ".gguf", ".safetensors",
     };
 
     private static readonly HashSet<string> HtmlExtensions = new(StringComparer.OrdinalIgnoreCase) { ".html", ".htm", ".xhtml" };
+
+    /// <summary>
+    /// What the common binary types are, by extension, for the note a file gets when it can't be read.
+    /// Types with no entry here are described by their first bytes instead (MagicByteDescription).
+    /// </summary>
+    private static readonly Dictionary<string, string> FileTypeDescriptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".dll"] = "a Windows DLL (a native library or a .NET assembly)",
+        [".exe"] = "a Windows executable",
+        [".so"] = "a Linux shared library",
+        [".dylib"] = "a macOS dynamic library",
+        [".pdb"] = "a debug symbol file",
+        [".obj"] = "a compiled object file",
+        [".o"] = "a compiled object file",
+        [".a"] = "an archive of object files (a static library)",
+        [".lib"] = "a library file (compiled objects or import symbols)",
+        [".class"] = "a compiled Java class file",
+        [".pyc"] = "a compiled Python file",
+        [".wasm"] = "a WebAssembly module",
+        [".gguf"] = "a GGUF model file (a quantized model for llama.cpp and similar)",
+        [".safetensors"] = "a safetensors model file (model weights)",
+        [".db"] = "a database file",
+        [".sqlite"] = "a SQLite database",
+        [".db-wal"] = "a SQLite write-ahead log",
+        [".db-shm"] = "a SQLite shared-memory file",
+        [".bin"] = "a binary file",
+        [".dat"] = "a data file",
+        [".pak"] = "a .pak archive (packed game data)",
+        [".bundle"] = "a bundle of packed assets",
+        [".unity3d"] = "a Unity asset bundle",
+        [".ttf"] = "a TrueType font",
+        [".otf"] = "an OpenType font",
+        [".woff"] = "a Web Open Font Format font",
+        [".woff2"] = "a Web Open Font Format 2 font",
+        [".doc"] = "an old-format Word document (Word 97-2003)",
+        [".xls"] = "an old-format Excel workbook (Excel 97-2003)",
+        [".ppt"] = "an old-format PowerPoint presentation (PowerPoint 97-2003)",
+        [".blend"] = "a Blender project",
+        [".fbx"] = "an FBX 3D model",
+        [".mp3"] = "an MP3 audio file",
+        [".ogg"] = "an Ogg audio file",
+        [".wav"] = "a WAV audio file",
+        [".flac"] = "a FLAC audio file",
+        [".m4a"] = "an M4A audio file",
+        [".mp4"] = "an MP4 video",
+        [".mkv"] = "an MKV video",
+        [".webm"] = "a WebM video",
+        [".avi"] = "an AVI video",
+        [".mov"] = "a QuickTime video",
+        [".png"] = "a PNG image",
+        [".jpg"] = "a JPEG image",
+        [".jpeg"] = "a JPEG image",
+        [".gif"] = "a GIF image",
+        [".bmp"] = "a bitmap image",
+        [".webp"] = "a WEBP image (the image formats that get seen are PNG, JPEG, GIF and BMP)",
+        [".ico"] = "an icon file",
+        [".tga"] = "a TGA image",
+        [".dds"] = "a DDS texture",
+        [".psd"] = "a Photoshop document",
+        [".svgz"] = "a gzipped SVG",
+        [".xcf"] = "a GIMP image",
+        [".kra"] = "a Krita image",
+        [".tif"] = "a TIFF image (the image formats that get seen are PNG, JPEG, GIF and BMP)",
+        [".tiff"] = "a TIFF image (the image formats that get seen are PNG, JPEG, GIF and BMP)",
+        [".heic"] = "a HEIC image (the image formats that get seen are PNG, JPEG, GIF and BMP)",
+        [".heif"] = "a HEIF image (the image formats that get seen are PNG, JPEG, GIF and BMP)",
+        [".avif"] = "an AVIF image (the image formats that get seen are PNG, JPEG, GIF and BMP)",
+        [".xz"] = "an xz-compressed file",
+        [".bz2"] = "a bzip2-compressed file",
+        [".nupkg"] = "a NuGet package (a zip of a .NET library)",
+        [".apk"] = "an APK (an Android package, a zip of the app)",
+    };
 
     private static readonly XNamespace WordNamespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private static readonly XNamespace SpreadsheetNamespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -83,10 +156,11 @@ public static class TextExtractor
         return BinaryExtensions.Contains(Path.GetExtension(fileName));
     }
 
-    private static readonly string[] ArchiveSuffixes = [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz"];
+    private static readonly string[] ArchiveSuffixes = [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".jar"];
 
     /// <summary>
-    /// True for the archive types Closure can look inside: .zip, .7z, .rar, .tar, .tar.gz, .tgz and single-file .gz.
+    /// True for the archive types Closure can look inside: .zip, .7z, .rar, .tar, .tar.gz, .tgz, single-file .gz and .jar
+    /// (a jar is a zip, so it's opened as one).
     /// </summary>
     public static bool IsArchive(string fileName)
     {
@@ -131,6 +205,114 @@ public static class TextExtractor
 
         var text = DecodeText(fileBytes);
         return HtmlExtensions.Contains(extension) ? WebReader.HtmlToText(text) : text;
+    }
+
+    /// <summary>
+    /// What a file is, in words, for the note a file gets when it can't be read: the extension's description when there
+    /// is one, else what the first bytes say, else "a binary file".
+    /// </summary>
+    public static string DescribeFileType(string fileName, byte[] fileBytes)
+    {
+        if (FileTypeDescriptions.TryGetValue(Path.GetExtension(fileName), out var extensionDescription))
+        {
+            return extensionDescription;
+        }
+
+        return MagicByteDescription(fileBytes) ?? "a binary file";
+    }
+
+    /// <summary>
+    /// The note a file Shapto attached but Closure can't read gets in place of its contents: what the file is, how big it
+    /// is, and that asking for a readable version beats guessing at what's inside.
+    /// </summary>
+    public static string DescribeUnreadableFile(string fileName, byte[] fileBytes)
+    {
+        return $"Shapto attached {fileName}. It is {DescribeFileType(fileName, fileBytes)} and {fileBytes.Length:N0} bytes. " +
+            "You can't read this type of file, so none of its contents are in this message — this note is all there is of it. " +
+            "If what's inside matters, ask Shapto to convert it to something readable (a PNG for images, .docx/.xlsx/.pptx for an old " +
+            "Office file, unpacked files for the rest), or to extract just the parts you need; don't guess at what's in it.";
+    }
+
+    /// <summary>
+    /// What a file's first bytes say it is, for files whose extension says nothing: archives, images and programs.
+    /// Null when they don't identify it.
+    /// </summary>
+    private static string? MagicByteDescription(byte[] fileBytes)
+    {
+        if (StartsWithBytes(fileBytes, "PK\u0003\u0004"u8) || StartsWithBytes(fileBytes, "PK\u0005\u0006"u8) || StartsWithBytes(fileBytes, "PK\u0007\u0008"u8))
+        {
+            return "a zip-based archive";
+        }
+
+        if (StartsWithBytes(fileBytes, "7z\u00BC\u00AF\u0027\u001C"u8))
+        {
+            return "a 7-Zip archive";
+        }
+
+        if (StartsWithBytes(fileBytes, "Rar!"u8))
+        {
+            return "a RAR archive";
+        }
+
+        if (StartsWithBytes(fileBytes, "\u001F\u008B"u8))
+        {
+            return "a gzip-compressed file";
+        }
+
+        if (StartsWithBytes(fileBytes, "BZh"u8))
+        {
+            return "a bzip2-compressed file";
+        }
+
+        if (StartsWithBytes(fileBytes, "\u00FD7zXZ\u0000"u8))
+        {
+            return "an xz-compressed file";
+        }
+
+        if (StartsWithBytes(fileBytes, "%PDF"u8))
+        {
+            return "a PDF file (a scan has no text layer to read)";
+        }
+
+        if (StartsWithBytes(fileBytes, "\u0089PNG"u8))
+        {
+            return "a PNG image";
+        }
+
+        if (StartsWithBytes(fileBytes, "\u00FF\u00D8\u00FF"u8))
+        {
+            return "a JPEG image";
+        }
+
+        if (StartsWithBytes(fileBytes, "GIF8"u8))
+        {
+            return "a GIF image";
+        }
+
+        if (fileBytes.Length >= 8 && fileBytes.AsSpan(4, 4).SequenceEqual("ftyp"u8))
+        {
+            return "an MP4-family video or image container";
+        }
+
+        if (StartsWithBytes(fileBytes, "\u007FELF"u8))
+        {
+            return "an ELF binary (a Linux program or library)";
+        }
+
+        if (StartsWithBytes(fileBytes, "SQLite format 3\u0000"u8))
+        {
+            return "a SQLite database";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// True when the bytes start with exactly the prefix.
+    /// </summary>
+    private static bool StartsWithBytes(byte[] fileBytes, ReadOnlySpan<byte> prefix)
+    {
+        return fileBytes.Length >= prefix.Length && fileBytes.AsSpan(0, prefix.Length).SequenceEqual(prefix);
     }
 
     /// <summary>
@@ -219,8 +401,9 @@ public static class TextExtractor
     }
 
     /// <summary>
-    /// Every file in a .zip, .7z, .rar, .tar, .tar.gz/.tgz or single-file .gz, with its bytes (null when it's over MaximumArchiveEntryBytes).
-    /// .7z and .rar go through SharpCompress; the rest use what .NET has built in.
+    /// Every file in a .zip, .jar, .7z, .rar, .tar, .tar.gz/.tgz or single-file .gz, with its bytes (null when it's over
+    /// MaximumArchiveEntryBytes). .7z and .rar go through SharpCompress; .zip and .jar use the ZipArchive both are; the rest
+    /// use what .NET has built in.
     /// </summary>
     private static IEnumerable<(string EntryPath, byte[]? EntryBytes)> EnumerateArchiveEntries(string fileName, byte[] fileBytes)
     {
@@ -276,7 +459,7 @@ public static class TextExtractor
 
             yield break;
         }
-        if (lowerName.EndsWith(".zip", StringComparison.Ordinal))
+        if (lowerName.EndsWith(".zip", StringComparison.Ordinal) || lowerName.EndsWith(".jar", StringComparison.Ordinal))
         {
             using var archive = new ZipArchive(new MemoryStream(fileBytes), ZipArchiveMode.Read);
             foreach (var entry in archive.Entries)

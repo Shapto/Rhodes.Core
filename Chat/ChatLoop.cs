@@ -1133,6 +1133,15 @@ public sealed partial class ChatLoop
                 continue;
             }
 
+            if (record.Kind == UploadStore.UnreadableKind)
+            {
+                // Nothing of an unreadable file is in the message: its text is the note of what the file is, and that's
+                // all Closure gets of it.
+                builder.Append("\n\n").Append(text);
+                attachmentChips.Add(new JsonObject { ["id"] = record.Id, ["fileName"] = record.FileName, ["estimatedTokens"] = record.EstimatedTokens, ["inline"] = true, ["mode"] = "file-unreadable" });
+                continue;
+            }
+
             var fitsInline = record.EstimatedTokens <= InlineAttachmentMaximumTokens && record.EstimatedTokens <= freeTokens * InlineAttachmentMaximumShareOfFreeContext;
             if (fitsInline)
             {

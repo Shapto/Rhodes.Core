@@ -56,13 +56,18 @@
                         <span class="compaction-label">COMPACTING</span>
                         <span id="compactionText"></span>
                     </div>
+                    <div class="stop-confirm" id="stopConfirmBanner" role="alert" hidden>
+                        <span>STOP CLOSURE? PRESS ESC AGAIN · IGNORING IT STOPS ASKING</span>
+                        <button type="button" class="stop-confirm-now" id="stopConfirmButton">STOP NOW</button>
+                        <button type="button" class="stop-confirm-cancel" id="stopConfirmCancel">cancel</button>
+                    </div>
                     <div class="attachment-row" id="pendingAttachments" hidden></div>
                     <div class="input-row">
                         <label for="messageInput" class="say label">SAY</label>
                         <textarea id="messageInput" rows="1" placeholder="talk to Closure · /quick skips thinking, /think forces it"></textarea>
-                        <button type="button" class="attach label" id="attachButton" title="Attach text files (or drop or paste them)">+ FILE</button>
+                        <button type="button" class="attach label" id="attachButton" title="Attach any file (drop or paste works too); types Closure can't read are kept with a note of what they are">+ FILE</button>
                         <button type="submit" class="send cut-small label" id="sendButton">SEND</button>
-                        <button type="button" class="stop label" id="stopButton" title="Esc" hidden>■ STOP</button>
+                        <button type="button" class="stop label" id="stopButton" title="Stop — Esc twice does the same" hidden>■ STOP</button>
                     </div>
                     <div class="form-footer">
                         <div class="mode-rows">
@@ -90,7 +95,7 @@
                                 <button type="button" class="talk-option" role="radio" aria-checked="false" data-value="b" title="Closure B on haven, in his own character (Data/closure-b.md). Needs haven's engine to be up.">B</button>
                             </div>
                         </div>
-                        <span class="shortcut-hint">↑ edit last · Esc stop</span>
+                        <button type="button" class="shortcut-hint" id="shortcutHintsButton" title="Keyboard shortcuts — press ? anywhere">↑ edit last · Esc ×2 stop · ?</button>
                         <div class="context-row" title="How much of Closure's context this chat uses. Compaction starts at the tick (70%).">
                             <span class="row-label">CONTEXT</span>
                             <div class="context-meter" data-context-meter>
