@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Globalization;
 using Rhodes.Core.Memory;
@@ -146,8 +146,8 @@ public sealed class ConversationCompactor
                 return false;
             }
 
-            conversationStore.SaveCompaction(conversation);
             conversation.LastContextTokens = estimatedTokens;
+            conversationStore.SaveCompaction(conversation);
 
             if (summarized)
             {

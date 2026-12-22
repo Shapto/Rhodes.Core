@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 
@@ -69,6 +69,9 @@ public sealed partial class ConversationStore : IDisposable
 
         // The other versions of edited or regenerated messages (ConversationBranching), as JSON; '' when there are none.
         AddColumnIfMissing("forks_json", "TEXT NOT NULL DEFAULT ''");
+
+        // How big the chat's last request was, in tokens, so compaction still knows to shrink it after a restart; NULL until the first reply.
+        AddColumnIfMissing("last_context_tokens", "INTEGER");
 
         // The search index holds what Shapto and Closure said (not tool results or thinking), one row per message.
         // Chats from before the index existed are indexed once, the first time the core starts with it.
@@ -222,7 +225,7 @@ public sealed partial class ConversationStore : IDisposable
     {
         lock (databaseLock)
         {
-            using var conversationCommand = CreateCommand(null, "SELECT title, last_user_message_at, summary, summary_covers_through, tool_results_collapsed_before, created_at, title_is_manual, memory_pass_through, title_pending, review_mode, auto_approve, talk_to, forks_json FROM conversations WHERE id = $id;", ("$id", conversationId));
+            using var conversationCommand = CreateCommand(null, "SELECT title, last_user_message_at, summary, summary_covers_through, tool_results_collapsed_before, created_at, title_is_manual, memory_pass_through, title_pending, review_mode, auto_approve, talk_to, forks_json, last_context_tokens FROM conversations WHERE id = $id;", ("$id", conversationId));
             using var conversationReader = conversationCommand.ExecuteReader();
             if (!conversationReader.Read())
             {
@@ -244,6 +247,7 @@ public sealed partial class ConversationStore : IDisposable
                 AutoApprove = conversationReader.GetInt64(10) != 0,
                 TalkTo = conversationReader.GetString(11) == Conversation.TalkToB ? Conversation.TalkToB : Conversation.TalkToA,
                 Forks = ConversationBranching.Deserialize(conversationReader.GetString(12)),
+                LastContextTokens = conversationReader.IsDBNull(13) ? null : conversationReader.GetInt32(13),
             };
 
             using var messagesCommand = CreateCommand(null, "SELECT message_json FROM conversation_messages WHERE conversation_id = $id ORDER BY position;", ("$id", conversationId));
@@ -263,11 +267,26 @@ public sealed partial class ConversationStore : IDisposable
         ConversationBranching.DropCompactedForks(conversation);
         lock (databaseLock)
         {
-            Execute(null, "UPDATE conversations SET summary = $summary, summary_covers_through = $summaryCoversThrough, tool_results_collapsed_before = $toolResultsCollapsedBefore, forks_json = $forksJson WHERE id = $id;",
+            Execute(null, "UPDATE conversations SET summary = $summary, summary_covers_through = $summaryCoversThrough, tool_results_collapsed_before = $toolResultsCollapsedBefore, forks_json = $forksJson, last_context_tokens = $lastContextTokens WHERE id = $id;",
                 ("$summary", conversation.Summary),
                 ("$summaryCoversThrough", conversation.SummaryCoversThrough),
                 ("$toolResultsCollapsedBefore", conversation.ToolResultsCollapsedBefore),
                 ("$forksJson", ConversationBranching.Serialize(conversation.Forks)),
+                ("$lastContextTokens", conversation.LastContextTokens),
+                ("$id", conversation.Id));
+        }
+    }
+
+    /// <summary>
+    /// Stores how big the chat's last request was in tokens (NULL until the next reply re-measures), so compaction
+    /// still knows the chat is over the limit right after the core starts, before the first reply of this run.
+    /// </summary>
+    public void SaveContextTokens(Conversation conversation)
+    {
+        lock (databaseLock)
+        {
+            Execute(null, "UPDATE conversations SET last_context_tokens = $lastContextTokens WHERE id = $id;",
+                ("$lastContextTokens", conversation.LastContextTokens),
                 ("$id", conversation.Id));
         }
     }

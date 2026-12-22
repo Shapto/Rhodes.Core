@@ -1,4 +1,4 @@
-﻿using Rhodes.Core.Memory;
+using Rhodes.Core.Memory;
 using Rhodes.Core.Tools;
 using System.Diagnostics;
 using System.Globalization;
@@ -592,6 +592,8 @@ public sealed partial class ChatLoop
                 if (promptTokens is not null)
                 {
                     conversation.LastContextTokens = promptTokens + completionTokens;
+                    // Stored, so compaction still knows how big the chat is after a restart (ConversationStore.Load reads it back).
+                    conversationStore.SaveContextTokens(conversation);
                 }
 
                 modelCalls++;
@@ -1985,24 +1987,34 @@ public sealed partial class ChatLoop
     }
 
     /// <summary>
-    /// Whether the model server refused a request for not fitting its context (llama-server: exceed_context_size_error).
+    /// Whether the model server refused a request for not fitting its context. llama-server has two shapes of it:
+    /// the older exceed_context_size_error and the newer "request exceeds the context window ... leaves no room to answer".
     /// </summary>
     private static bool IsContextOverflow(InvalidOperationException exception)
     {
-        return exception.Message.StartsWith("Model server returned 400", StringComparison.Ordinal) && (exception.Message.Contains("exceed_context_size", StringComparison.Ordinal) || exception.Message.Contains("exceeds the available context", StringComparison.Ordinal));
+        return exception.Message.StartsWith("Model server returned 400", StringComparison.Ordinal) && (exception.Message.Contains("exceed_context_size", StringComparison.Ordinal) || exception.Message.Contains("exceeds the available context", StringComparison.Ordinal) || exception.Message.Contains("exceeds the context window", StringComparison.Ordinal) || exception.Message.Contains("leaves no room to answer", StringComparison.Ordinal));
     }
 
     /// <summary>
-    /// The prompt size llama-server reports in an exceed_context_size_error, so the next estimate starts from the real ratio.
+    /// The prompt size a refusal reports, in either shape llama-server uses, so the next estimate starts from the real ratio:
+    /// the older exceed_context_size_error's "n_prompt_tokens", or the newer "prompt (199037 tokens) leaves no room to answer".
     /// </summary>
     private static int? ReadOverflowPromptTokens(InvalidOperationException exception)
     {
         var match = OverflowPromptTokensPattern().Match(exception.Message);
+        if (!match.Success)
+        {
+            match = RefusedPromptTokensPattern().Match(exception.Message);
+        }
+
         return match.Success && int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var promptTokens) ? promptTokens : null;
     }
 
     [GeneratedRegex("\"n_prompt_tokens\"\\s*:\\s*(\\d+)")]
     private static partial Regex OverflowPromptTokensPattern();
+
+    [GeneratedRegex("prompt \\((\\d+) tokens?\\)", RegexOptions.IgnoreCase)]
+    private static partial Regex RefusedPromptTokensPattern();
 
     /// <summary>
     /// Collapses every tool result she can still see except the newest few, this turn's included, the same way

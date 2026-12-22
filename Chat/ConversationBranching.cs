@@ -256,6 +256,8 @@ public sealed class ConversationBranching
 
         conversation.ToolResultsCollapsedBefore = Math.Min(conversation.ToolResultsCollapsedBefore, conversation.Messages.Count);
         conversation.LastContextTokens = null;
+        // Stored too: the tail was replaced, so the old size no longer describes the chat and compaction must measure again.
+        conversationStore.SaveContextTokens(conversation);
         var lastUserMessage = conversation.Messages.LastOrDefault(message => GetString(message["role"]) == "user");
         var lastSentAtText = GetString(lastUserMessage?["rhodes_sent_at"]);
         conversation.LastUserMessageAt = lastUserMessage is null ? null : DateTimeOffset.TryParse(lastSentAtText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var lastSentAt) ? lastSentAt : conversation.LastUserMessageAt;
